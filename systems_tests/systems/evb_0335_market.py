@@ -2,7 +2,7 @@
 
 import matplotlib.pyplot as plt
 
-from syphen import (
+from core_engine.syphen import (
     DependentExpressionElement,
     SemanticAttribute,
     SemanticValueType,
@@ -12,7 +12,7 @@ from syphen import (
     ValueConstraints,
     VariableElement,
 )
-from sypron import NormalDistribution, RandomVariableElement, SypronStateModel
+from core_engine.sypron import NormalDistribution, RandomVariableElement, SypronStateModel
 
 
 systemic_space = SystemicSpace()

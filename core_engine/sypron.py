@@ -16,7 +16,7 @@ from uuid import UUID
 import numpy as np
 import sympy as sym
 
-from syphen import (
+from core_engine.syphen import (
     FunctionElement,
     SystemState,
     SystemicSpace,
@@ -249,7 +249,9 @@ class StochasticFunctionElement(FunctionElement):
         )
         return FunctionRealization(self, coefficients)
 
+# =====================================
 # NUMERICAL EVALUATION AND SAMPLING
+# =====================================
 
 @dataclass(frozen=True)
 class FunctionRealization:
@@ -379,7 +381,7 @@ class StateSimulationResult:
         }
 
 # ===========================
-# 
+# ESTADOS PROBABILISTAS
 # ===========================
 
 class SypronStateModel:

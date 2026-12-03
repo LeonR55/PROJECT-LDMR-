@@ -89,6 +89,34 @@ class Entity(ABC):
         self.systemic_space.create(self.identificator.id, self)
 
 # =================================
+# CLASS DECLARATION
+# =================================
+
+class Archetype:
+
+    def __init__(self, entity_type: UUID, ) -> None:
+
+        self.entity_type = 
+
+
+
+        self.ARCHETYPICAL_ENTITIES = (SystemState, 
+            SystemStructure, 
+            SystemSemantics, 
+            SystemProcessor, 
+            Process, 
+            Component, 
+            System, )
+
+    def create_archetype_from_entity(self) -> None:
+        pass
+
+    def instantiate(self) -> None:
+        pass
+
+    
+
+# =================================
 # SYSTEMS STATE
 # =================================
 
@@ -161,8 +189,7 @@ class VariableElement(StateElement):
 
     @property
     def value(self) -> Optional[float]:
-        raise AttributeError("Lee o modifica el valor mediante el SystemState propietario."
-)
+        raise AttributeError("Lee o modifica el valor mediante el SystemState propietario.")
 
 
 DiscreteValue = Union[str, int, bool, Enum]
@@ -1373,16 +1400,11 @@ class ProcessCondition(Entity):
         return values[0] >= values[1]
 
 class ProcessTrigger(Entity):
-    def __init__(
-        self,
-        systemic_space: SystemicSpace,
-        kind: ProcessTriggerKind,
-        processor_id: Optional[UUID] = None,
-        condition_id: Optional[UUID] = None,
-        interval: Optional[float] = None,
-        initial_delay: Optional[float] = None,
-        scheduled_at: Optional[datetime] = None,
-    ) -> None:
+
+    def __init__(self, systemic_space: SystemicSpace, kind: ProcessTriggerKind, processor_id: Optional[UUID] = None,
+        condition_id: Optional[UUID] = None, interval: Optional[float] = None, initial_delay: Optional[float] = None,
+        scheduled_at: Optional[datetime] = None,) -> None:
+
         super().__init__(systemic_space)
         if kind is ProcessTriggerKind.TOKEN_RECEIVED and processor_id is None:
             raise ValueError("TOKEN_RECEIVED requiere processor_id.")
@@ -1954,21 +1976,16 @@ class SystemProcessor(Entity):
 
 class Component(Entity):
 
-    def __init__(
-        self,
-        systemic_space: SystemicSpace,
-        is_system: bool = False,
-        label: Optional[str] = None,
-    ) -> None:
+    def __init__(self, systemic_space: SystemicSpace, is_system: bool = False, label: Optional[str] = None, ) -> None:
 
         super().__init__(systemic_space = systemic_space)
-        self.identificator : Identification = Identification(
-            entity=Ontology.EntityType.COMPONENT,
-            label=label,
-        )
+        self.identificator : Identification = Identification(entity=Ontology.EntityType.COMPONENT, label=label,)
         self.space_auto_registry()
 
         self.system_state : SystemState = SystemState(self.systemic_space)
+        self.processor : SystemProcessor = SystemProcessor(self.systemic_space)
+        self.semantics : SystemSemantics = SystemSemantics(self.systemic_space)
+        self.processes : dict[UUID, Process] = {} # Gestionar para que el sistema establezca el orden entre los procesos de sus componentes y los declarados propios
 
         self.system : Optional[System] = System(systemic_space = systemic_space) if is_system else None
 
@@ -2755,6 +2772,7 @@ class SemanticAttribute:
 
 @dataclass
 class SemanticArchetype:
+
     name: str
     kind: SemanticEntityKind
     parent_id: Optional[UUID] = None
@@ -2823,6 +2841,7 @@ class SystemSemantics(Entity):
 
         self.owner_system_id = owner_system_id
 
+        # A REVISIÓN 
         self.archetypes: dict[UUID, SemanticArchetype] = {}
         self.instances: dict[UUID, Entity] = {}
         
@@ -2914,13 +2933,9 @@ class SystemSemantics(Entity):
             raise KeyError("La unidad del atributo no pertenece a este dominio.")
         archetype.attributes[attribute.name] = attribute
 
-    def define_archetype_from_instance(
-        self,
-        name: str,
-        entity_id: UUID,
-        *,
-        tags: tuple[str, ...] = (),
-    ) -> SemanticArchetype:
+    def define_archetype_from_instance(self, name: str, entity_id: UUID,
+        *, tags: tuple[str, ...] = (), ) -> SemanticArchetype:
+        
         entity = self.systemic_space.get(entity_id)
         if not isinstance(entity, (Component, System)):
             raise TypeError("Solo se pueden usar System o Component como prototipos.")
@@ -2932,6 +2947,7 @@ class SystemSemantics(Entity):
         combined_tags = set(entity.semantic_tags)
         combined_tags.update(self._validate_tag(tag) for tag in tags)
         archetype = self.define_archetype(name, kind, tags=tuple(combined_tags))
+
         for attribute_name, value in entity.semantic_attributes.items():
             value_type = (
                 SemanticValueType.BOOLEAN
@@ -2957,17 +2973,17 @@ class SystemSemantics(Entity):
         self.instances[entity_id] = entity
         return archetype
 
-    def instantiate(
-        self,
-        archetype_id: UUID,
-        *,
-        label: Optional[str] = None,
-        attributes: Optional[dict[str, Any]] = None,
-        tags: tuple[str, ...] = (),
-    ) -> Component | System:
+    """REVISIÓN SE BUSCA LA ARQUITECTURA OOP: CLASE - INSTANCIA - ATRIBUTO NO SOLO PARA EL DOMINIO SEMANTICO SI 
+    NO PARA CADA UNO DE LOS ELEMENTOS POSIBLES DEL SISTEMA, COMPONENTES Y EL SISTEMA EN SIMISMO
+    """
+
+    def instantiate(self, archetype_id: UUID,*, label: Optional[str] = None,
+        attributes: Optional[dict[str, Any]] = None, tags: tuple[str, ...] = (), ) -> Component | System:
+        
         archetype = self.archetypes.get(archetype_id)
         if archetype is None:
             raise KeyError("El arquetipo no pertenece a este dominio semántico.")
+        
         specifications = self._archetype_attributes(archetype_id)
         values = {
             name: specification.validate(deepcopy(specification.default))
@@ -3394,8 +3410,7 @@ class SystemSemantics(Entity):
 
 class System(Entity):
 
-# System Attributes
-
+    # System Attributes
     def __init__(self, systemic_space: SystemicSpace, label: Optional[str] = None,) -> None:
 
         super().__init__(systemic_space)
@@ -3418,6 +3433,7 @@ class System(Entity):
         self._condition_poll_interval: Optional[float] = None
         self._simulation_time = 0.0
         self._calendar_clock: Optional[SimulationClock] = None
+        
         self.history: Optional[TemporalHistory] = None
 
         self.SYSTEMIC_ATRIBUTES : dict[Any, Any] = {
@@ -3766,93 +3782,12 @@ class Source:
                 f"{entity_type.__name__}."
             ) from None    
 
-# WITHOUT IMPLEMENTATION
-class FlatSpaceTopology:
-
-    graph : nx.MultiDiGraph
-    systemic_space : SystemicSpace
-
-    max_z : Optional[int]
-    min_z : Optional[int]
-
-    def __init__(self, systemic_space : SystemicSpace) -> None:
-        self.graph = nx.MultiDiGraph()
-        self.systemic_space : SystemicSpace = systemic_space
-
-    def suscribe_node(self, component_or_system : UUID, z_criterion : int) -> None:
-        self.graph.add_node(component_or_system, z_level = z_criterion)
-
-    def create_mereolation(self, system: UUID, component: UUID):
-        # Access both Z levels
-        system_z = self.graph.nodes[system]["z_level"]
-        component_z = self.graph.nodes[component]["z_level"]
-        
-        # Operation Lock 
-        if system_z <= component_z:
-            raise ValueError(
-                f"Cannot create relation: system Z-level ({system_z}) "
-                f"must be strictly greater than component Z-level ({component_z})."
-            )
-            
-        # Generate Mereolation
-        self.graph.add_edge(system, component, relation_type = "Mereological")
-
-    def create_flat_relation(self, component_A : UUID, component_B : UUID, relation_type : str):
-        self.graph.add_edge(component_A, component_B, relation = relation_type)
-
-    # SYSTEM OPERATIONS
-
-    def suscribe_system_components(self):
-        pass
-
-# WITHOUT IMPLEMENTATION 
-class SpaceMainTopology:
-
-    def __init__(self, systemic_space : SystemicSpace) -> None:
-        self.graph : nx.MultiDiGraph = nx.MultiDiGraph()
-        self.systemic_space : SystemicSpace = systemic_space
-
-class ValidationEngine:
-
-    def __init__(self, systemic_space):
-
-        self.systemic_space : SystemicSpace = systemic_space
-
-    # Validación de Existencia en Registros 
-    def validate_existence(self, entity : UUID) -> bool:
-        for entity_dict in vars(self.systemic_space.source).values():
-            if entity in entity_dict:
-                return True
-        return False
-
-    # Validación de Requerimentos de Tipos de Entidad 
-    def validate_entity_class(self, entity : UUID, expected_entity_type : Any) -> bool:
-        validation = self.systemic_space.get(entity)
-        return isinstance(validation, expected_entity_type)
-
-    # Validación de Unico
-    def validate_uniqueness(self, entity : UUID, entity_Type : Ontology.EntityType) -> None:
-        pass
-
 class SystemicSpace:
-
-    identificator : Identification
-
-    validator : ValidationEngine
-
-    source : Source
-    space_main_topology : SpaceMainTopology
-    flat_space : FlatSpaceTopology 
 
     def __init__(self):
 
-        self.identificator = Identification(entity = Ontology.EntityType.SPACE)
-        self.validator = ValidationEngine(systemic_space = self)
-
+        self.identificator : Identification = Identification(entity = Ontology.EntityType.SPACE)
         self.source = Source()
-
-        self.space_main_topology = SpaceMainTopology(systemic_space = self)
-        self.flat_space = FlatSpaceTopology(systemic_space = self)
 
     # CRUD SOURCE MANAGING
     def create(self, ID : UUID , entity : Entity) -> None:
@@ -3878,23 +3813,7 @@ class SystemicSpace:
                 return
         raise KeyError(f"Entity with ID {ID} in any source")
 
-    # COMPLEX CRUD
-    def create_from_system(self, source_system : UUID) -> None:
-        system = self.get(source_system)
-        for entity_dict in vars(system.source).values():
-            for entity in entity_dict.values():
-                self.create(entity.identificator.id, entity)
-
-    def delete_system_from_source(self, system_id : UUID) -> None:
-        system = self.get(system_id)
-        if not isinstance(system, System):
-            raise KeyError(f"System with ID {system_id} not found")
-
-        for entity_dict in (system.ontologies, system.structures, system.states):
-            for description_id in tuple(entity_dict):
-                self.delete(description_id)
-        self.delete(system_id)
-
+    
 # ======================================
 # SYSTEMS TEST ZONE
 # ======================================
@@ -3912,11 +3831,7 @@ if __name__ == "__main__":
         is_system=True,
         label="Timing chain",
     )
-    intake_module = Component(
-        systemic_space,
-        is_system=True,
-        label="Intake",
-    )
+    intake_module = Component(systemic_space, is_system=True, label="Intake", )
     exhaust_module = Component(
         systemic_space,
         is_system=True,
@@ -3924,6 +3839,7 @@ if __name__ == "__main__":
     )
     if timing_chain.system is None or intake_module.system is None or exhaust_module.system is None:
         raise RuntimeError("The engine subsystems must have their own System descriptions.")
+    
     timing_chain_system = timing_chain.system
     intake_system = intake_module.system
     exhaust_system = exhaust_module.system
