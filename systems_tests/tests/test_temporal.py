@@ -27,6 +27,16 @@ from core_engine.syphen import (
 
 
 class TemporalFeaturesTests(unittest.TestCase):
+    def test_temporal_api_is_owned_by_system_processes(self):
+        system = System(SystemicSpace())
+
+        self.assertFalse(hasattr(system, "simulation_time"))
+        self.assertFalse(hasattr(system, "run_simpy"))
+        self.assertFalse(hasattr(system, "enable_history"))
+        self.assertTrue(hasattr(system.processes, "simulation_time"))
+        self.assertTrue(hasattr(system.processes, "run_simpy"))
+        self.assertTrue(hasattr(system.processes, "enable_history"))
+
     def make_state(self, **variables):
         space = SystemicSpace()
         state = SystemState(space)
@@ -42,10 +52,10 @@ class TemporalFeaturesTests(unittest.TestCase):
 
     def test_history_records_numeric_samples_and_discrete_events(self):
         _, system, state, elements = self.make_state(level=(1.0, None))
-        history = system.enable_history()
+        history = system.processes.enable_history()
 
         state.set_value(elements["level"].identificator.id, 2.0)
-        system.record_discrete(
+        system.processes.record_discrete(
             state.identificator.id,
             elements["level"].identificator.id,
             "high",
@@ -57,7 +67,7 @@ class TemporalFeaturesTests(unittest.TestCase):
 
     def test_history_exposes_numeric_element_trajectory(self):
         _, system, state, elements = self.make_state(position=(0.0, None))
-        history = system.enable_history()
+        history = system.processes.enable_history()
         position_id = elements["position"].identificator.id
 
         state.set_value(position_id, 0.043)
@@ -85,7 +95,7 @@ class TemporalFeaturesTests(unittest.TestCase):
         state.add_element(phase.identificator.id)
         system = System(space)
         system.suscribe_systemic_description(state.identificator.id)
-        history = system.enable_history()
+        history = system.processes.enable_history()
 
         state.set_discrete_value(phase.identificator.id, "active")
 
@@ -162,7 +172,7 @@ class TemporalFeaturesTests(unittest.TestCase):
         process.add_action(action.identificator.id)
         system.suscribe_systemic_description(process.identificator.id)
 
-        system.run_simpy(until=2.1, condition_interval=0.5)
+        system.processes.run_simpy(until=2.1, condition_interval=0.5)
 
         self.assertEqual(state.read_value(count.identificator.id), 1.0)
 
@@ -192,19 +202,19 @@ class TemporalFeaturesTests(unittest.TestCase):
         process.add_action(action.identificator.id)
         system.suscribe_systemic_description(process.identificator.id)
 
-        system.run_simpy(until=1.5, calendar_origin=origin)
+        system.processes.run_simpy(until=1.5, calendar_origin=origin)
         self.assertEqual(state.read_value(value.identificator.id), 0.0)
-        system.run_simpy(until=2.1)
+        system.processes.run_simpy(until=2.1)
 
         self.assertEqual(state.read_value(value.identificator.id), 5.0)
         self.assertEqual(
-            system.simulation_datetime,
+            system.processes.simulation_datetime,
             origin + timedelta(seconds=2.1),
         )
 
     def test_ode_integrator_commits_final_value_and_records_path(self):
         _, system, state, elements = self.make_state(level=(1.0, None))
-        history = system.enable_history()
+        history = system.processes.enable_history()
         element_id = elements["level"].identificator.id
         integrator = ODEIntegrator(
             state,

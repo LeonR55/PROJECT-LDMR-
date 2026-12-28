@@ -4,8 +4,6 @@ import matplotlib.pyplot as plt
 
 from core_engine.syphen import (
     DependentExpressionElement,
-    SemanticAttribute,
-    SemanticValueType,
     System,
     SystemState,
     SystemicSpace,
@@ -20,23 +18,6 @@ market = System(systemic_space, label="EVB-0335 market")
 market_state = SystemState(systemic_space)
 market.suscribe_systemic_description(market_state.identificator.id)
 
-asset_archetype = market.semantics.define_archetype_from_instance(
-    "Equity asset",
-    market.identificator.id,
-    tags=("market asset",),
-)
-market.semantics.add_attribute(
-    asset_archetype.id,
-    SemanticAttribute(
-        name="ticker",
-        value_type=SemanticValueType.STRING,
-        default="EVB-0335",
-    ),
-)
-market.semantics.add_tag(market.identificator.id, "asset>equity")
-market.semantics.add_base_dimension("currency")
-usd = market.semantics.define_unit("US dollar", "USD", {"currency": 1})
-
 price = RandomVariableElement(
     systemic_space,
     "price",
@@ -45,35 +26,30 @@ price = RandomVariableElement(
     constraints=ValueConstraints(minimum=0.0),
 )
 market_state.add_element(price.identificator.id)
-market.semantics.bind_state_variable(market_state, price.identificator.id, usd.id)
 
 price_history_01 = VariableElement(
     systemic_space, "price_history_01", initial_value=100.0,
     constraints=ValueConstraints(minimum=0.0),
 )
 market_state.add_element(price_history_01.identificator.id)
-market.semantics.bind_state_variable(market_state, price_history_01.identificator.id, usd.id)
 
 price_history_02 = VariableElement(
     systemic_space, "price_history_02", initial_value=100.0,
     constraints=ValueConstraints(minimum=0.0),
 )
 market_state.add_element(price_history_02.identificator.id)
-market.semantics.bind_state_variable(market_state, price_history_02.identificator.id, usd.id)
 
 price_history_03 = VariableElement(
     systemic_space, "price_history_03", initial_value=100.0,
     constraints=ValueConstraints(minimum=0.0),
 )
 market_state.add_element(price_history_03.identificator.id)
-market.semantics.bind_state_variable(market_state, price_history_03.identificator.id, usd.id)
 
 price_history_04 = VariableElement(
     systemic_space, "price_history_04", initial_value=100.0,
     constraints=ValueConstraints(minimum=0.0),
 )
 market_state.add_element(price_history_04.identificator.id)
-market.semantics.bind_state_variable(market_state, price_history_04.identificator.id, usd.id)
 
 distribution_expression = DependentExpressionElement(
     systemic_space,

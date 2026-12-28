@@ -200,7 +200,7 @@ class SystemPropagationTests(unittest.TestCase):
         process.add_action(action.identificator.id)
         system.suscribe_systemic_description(process.identificator.id)
 
-        system.run_simpy(until=1.1, condition_interval=0.5)
+        system.processes.run_simpy(until=1.1, condition_interval=0.5)
 
         self.assertEqual(
             state.read_discrete_value(result.identificator.id),
@@ -218,7 +218,7 @@ class SystemPropagationTests(unittest.TestCase):
         right_component.system_state.add_element(y.identificator.id)
         system.suscribe_systemic_description(left_component.system_state.identificator.id)
         system.suscribe_systemic_description(right_component.system_state.identificator.id)
-        system.enable_history()
+        system.processes.enable_history()
         integrator = ODEIntegrator(
             (left_component.system_state, right_component.system_state),
             (x.identificator.id, y.identificator.id),
@@ -420,7 +420,7 @@ class ProcessorFlowTests(unittest.TestCase):
         process.add_action(action.identificator.id)
         system.suscribe_systemic_description(process.identificator.id)
 
-        system.run_simpy(until=1.1)
+        system.processes.run_simpy(until=1.1)
 
         self.assertAlmostEqual(source_state.read_value(source_stock.identificator.id), 1.75)
         self.assertAlmostEqual(target_state.read_value(target_stock.identificator.id), 2.25)
