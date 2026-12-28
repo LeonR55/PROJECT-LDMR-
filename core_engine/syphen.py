@@ -37,9 +37,13 @@ class Ontology:
 
         NOT_DEFINED = auto()
 
+        SYSTEM_CATEGORY = auto()
+
         ELEMENT = auto()
         FUNCTION_ELEMENT = auto()
         SYSTEM_STATE = auto()
+
+        SEMANTIC_STATE = auto()
 
         PROCESS = auto()
         PROCESS_VALUE = auto()
@@ -48,7 +52,6 @@ class Ontology:
         PROCESS_TRIGGER = auto()
         PROCESS_ACTION = auto()
 
-        SYSTEM_SEMANTICS = auto()
         SYSTEM_STRUCTURE = auto()
         SYSTEM_RELATION = auto()
         STATE_COUPLING_STRUCTURE = auto()
@@ -65,7 +68,7 @@ class Ontology:
         
         SPACE = auto()
     
-@dataclass
+@dataclass 
 class Identification:
 
     id : UUID = field(init = False, default_factory = uuid4)
@@ -88,19 +91,165 @@ class Entity(ABC):
 
 """CATEGORIES AND INSTANCES"""
 
+@dataclass(frozen=True)
+class CategoryConstraint:
+    """Count and membership limits for a named category composition."""
+
+    minimum: int = 0
+    maximum: Optional[int] = None
+    required_names: tuple[str, ...] = ()
+    allowed_types: tuple[type, ...] = ()
+
+    def __post_init__(self) -> None:
+        if isinstance(self.minimum, bool) or not isinstance(self.minimum, int):
+            raise TypeError("minimum debe ser un entero.")
+        if self.maximum is not None and (
+            isinstance(self.maximum, bool) or not isinstance(self.maximum, int)
+        ):
+            raise TypeError("maximum debe ser un entero o None.")
+        if any(not isinstance(item_type, type) for item_type in self.allowed_types):
+            raise TypeError("allowed_types debe contener tipos de Python.")
+        if self.minimum < 0 or (
+            self.maximum is not None and self.maximum < self.minimum
+        ):
+            raise ValueError("Los límites de la categoría son inconsistentes.")
+
+    def validate(self, items: Mapping[Any, Any], subject: str) -> None:
+        count = len(items)
+        if count < self.minimum:
+            raise ValueError(
+                f"{subject} requiere al menos {self.minimum} elementos."
+            )
+        if self.maximum is not None and count > self.maximum:
+            raise ValueError(
+                f"{subject} permite como máximo {self.maximum} elementos."
+            )
+        names = {
+            getattr(item, "name", None)
+            or getattr(getattr(item, "identificator", None), "label", None)
+            for item in items.values()
+        }
+        missing = set(self.required_names) - names
+        if missing:
+            raise ValueError(
+                f"{subject} requiere los elementos: {', '.join(sorted(missing))}."
+            )
+        if self.allowed_types and any(
+            not isinstance(item, self.allowed_types) for item in items.values()
+        ):
+            expected = ", ".join(item_type.__name__ for item_type in self.allowed_types)
+            raise TypeError(f"Los elementos de {subject} deben ser de tipo {expected}.")
+
+
 class SystemicCategory(Entity):
 
+    """A snapshot-based System/Component blueprint with composition policies.
+
+    Composition is exact by default. A ``constraints`` entry relaxes that
+    collection into count, required-name, and allowed-type rules. Parameter
+    paths target state variables (``state.name``), semantic properties
+    (``semantic.name``), or a named component in a System
+    (``components.label.state.name``).
+
+    Constraint paths are ``structures``, ``states``, ``processors``,
+    ``processes``, ``components``, ``state_elements``, ``semantic_properties``,
+    ``processor_ports``, ``structure_nodes``, ``structure_relations``,
+    ``process_triggers``, and ``process_actions``.
+    """
+
     def __init__(self,
-        systemic_space : SystemicSpace, 
-        system_schema : System,
-
+                 
+        system_schema: System | Component | SystemicSpace,
+        template: Optional[System | Component] = None,
+        category_name: Optional[str] = None,
+        *,
+        systemic_space: Optional[SystemicSpace] = None,
+        label: Optional[str] = None,
+        constraints: Optional[Mapping[str, CategoryConstraint]] = None,
     ) -> None:
-        super().__init__(systemic_space = systemic_space)
-        self.identificator : Identification = Identification(entity = Ontology.EntityType.SYSTEM_SEMANTICS)
+
+        if isinstance(system_schema, SystemicSpace):
+            if template is None:
+                raise TypeError(
+                    "SystemicCategory requiere un System o Component como plantilla."
+                )
+            schema = template
+            category_space = systemic_space or system_schema
+        else:
+            if template is not None:
+                raise TypeError(
+                    "No se debe proporcionar template cuando la plantilla es el primer argumento."
+                )
+            schema = system_schema
+            if not isinstance(schema, (System, Component)):
+                raise TypeError("La plantilla debe ser un System o Component.")
+            category_space = systemic_space or schema.systemic_space
+        if not isinstance(schema, (System, Component)):
+            raise TypeError("La plantilla debe ser un System o Component.")
+        if category_space is not schema.systemic_space:
+            raise ValueError("La categoría y su plantilla deben compartir SystemicSpace.")
+
+        super().__init__(systemic_space=category_space)
+        self.identificator: Identification = Identification(
+            entity=Ontology.EntityType.SYSTEM_CATEGORY,
+            label=label or category_name,
+        )
         self.space_auto_registry()
-        self.semantic_state : SystemicSemanticState = SystemicSemanticState()
+        self.system_schema: System | Component = deepcopy(
+            schema,
+            {id(schema.systemic_space): schema.systemic_space},
+        )
+        self.category_name = category_name or label or "Systemic category"
+        self.constraints = dict(constraints or {})
 
+    def instantiate(
+        self,
+        systemic_space: Optional[SystemicSpace] = None,
+        parameters: Optional[Mapping[str, Any]] = None,
+    ) -> System | Component:
+        target_space = systemic_space or self.systemic_space
+        instance = _clone_entity_graph(self.system_schema, SystemicSpace())
+        self._apply_parameters(instance, parameters or {})
+        self.validate(instance)
+        _register_entity_graph(instance, target_space)
+        instance.category = self
+        return instance
 
+    def generate_instance(
+        self,
+        systemic_space: Optional[SystemicSpace] = None,
+        parameters: Optional[Mapping[str, Any]] = None,
+    ) -> System | Component:
+        return self.instantiate(systemic_space, parameters)
+
+    def validate(self, instance: System | Component) -> None:
+        if not isinstance(instance, type(self.system_schema)):
+            raise TypeError(
+                f"La categoría requiere {type(self.system_schema).__name__}."
+            )
+        _validate_category_composition(
+            self.system_schema,
+            instance,
+            self.constraints,
+        )
+
+    def _apply_parameters(
+        self,
+        instance: System | Component,
+        parameters: Mapping[str, Any],
+    ) -> None:
+        for parameter, value in parameters.items():
+            path = parameter.split(".")
+            target_name = path[-1]
+            matches = _find_parameter_targets(instance, target_name, ".".join(path[:-1]))
+            if not matches:
+                raise KeyError(f"No existe el parámetro '{parameter}' en la categoría.")
+            if len(matches) > 1:
+                raise ValueError(
+                    f"El parámetro '{parameter}' es ambiguo; especifique su ruta."
+                )
+            setter = matches[0]
+            setter(value)
 
 """ ATTRIBUTES AND SEMANTIC STATES"""
 
@@ -118,17 +267,60 @@ class SystemicAttribute:
         self.data : Any = data
         self.type : Any = None
 
-class SystemicSemanticState:
+class SystemicProperty:
+    def __init__(self, name: str, value: Any, value_type: Optional[type] = None) -> None:
+        if not name or not name.strip():
+            raise ValueError("SystemicProperty requiere un nombre no vacío.")
+        self.name = name
+        self.value = value
+        self.value_type = value_type or type(value)
+
+    def validate(self, value: Any) -> Any:
+        if self.value_type is not Any and (
+            not isinstance(value, self.value_type)
+            or (self.value_type is int and isinstance(value, bool))
+        ):
+            raise TypeError(
+                f"La propiedad '{self.name}' requiere valores de tipo "
+                f"{self.value_type.__name__}."
+            )
+        return value
+
+class SystemicSemanticState(Entity):
     
     def __init__(
-        self, ) -> None:
+        self,
+        systemic_space : SystemicSpace ) -> None:
+
+        super().__init__(systemic_space = systemic_space)
+        self.identificator : Identification = Identification(entity = Ontology.EntityType.SEMANTIC_STATE)
+        self.space_auto_registry()
         self.attributes : list[SystemicAttribute] = []
+        self.properties: dict[str, SystemicProperty] = {}
+
+    def add_property(self, property: SystemicProperty) -> None:
+        if not isinstance(property, SystemicProperty):
+            raise TypeError("Se requiere una instancia de SystemicProperty.")
+        if property.name in self.properties:
+            raise ValueError(f"La propiedad '{property.name}' ya existe.")
+        self.properties[property.name] = property
+
+    def set_value(self, name: str, value: Any) -> None:
+        property = self.properties.get(name)
+        if property is None:
+            raise KeyError(f"No existe la propiedad semántica '{name}'.")
+        property.value = property.validate(value)
+
+    @property
+    def access_state(self) -> dict[str, Any]:
+        return {name: property.value for name, property in self.properties.items()}
 
     @property 
-    def access_values(self) -> None:
-        attributes_dict = {}
+    def access_values(self) -> dict[str, Any]:
+        attributes_dict : dict[str, Any] = {}
         for attribute in self.attributes:
             attributes_dict[attribute.name] = attribute.data
+        attributes_dict.update(self.access_state)
         return attributes_dict
 
 # =================================
@@ -2399,13 +2591,31 @@ class Component(Entity):
         self.identificator : Identification = Identification(entity=Ontology.EntityType.COMPONENT, label=label,)
         self.space_auto_registry()
 
-        self.semantic_state : SystemicSemanticState
+        self.systemic_semantic_state: SystemicSemanticState = SystemicSemanticState(
+            systemic_space
+        )
+        self.semantic_state = self.systemic_semantic_state
         self.component_structure : SystemStructure = SystemStructure(systemic_space = systemic_space)
         self.system_state : SystemState = SystemState(self.systemic_space)
         self.processor : SystemProcessor = SystemProcessor(self.systemic_space)
         self.processes : dict[UUID, Process] = {} # Gestionar para que el sistema establezca el orden entre los procesos de sus componentes y los declarados propios
 
         self.system : Optional[System] = System(systemic_space = systemic_space) if is_system else None
+
+    @classmethod
+    def from_category(
+        cls,
+        category: SystemicCategory,
+        systemic_space: Optional[SystemicSpace] = None,
+        label: Optional[str] = None,
+        parameters: Optional[Mapping[str, Any]] = None,
+    ) -> Component:
+        instance = category.instantiate(systemic_space, parameters)
+        if not isinstance(instance, cls):
+            raise TypeError("La categoría no describe un Component.")
+        if label is not None:
+            instance.identificator.label = label
+        return instance
 
 class SystemRelation(Entity):
 
@@ -3150,6 +3360,21 @@ class System(Entity):
             Process: self.processes,
         }
 
+    @classmethod
+    def from_category(
+        cls,
+        category: SystemicCategory,
+        systemic_space: Optional[SystemicSpace] = None,
+        label: Optional[str] = None,
+        parameters: Optional[Mapping[str, Any]] = None,
+    ) -> System:
+        instance = category.instantiate(systemic_space, parameters)
+        if not isinstance(instance, cls):
+            raise TypeError("La categoría no describe un System.")
+        if label is not None:
+            instance.identificator.label = label
+        return instance
+
     def suscribe_systemic_description(self, description : UUID) -> None:
         description_entity = self.systemic_space.get(description)
         if description_entity is None:
@@ -3267,6 +3492,557 @@ class SystemicSpace:
                 del entity_dict[ID]
                 return
         raise KeyError(f"Entity with ID {ID} in any source")
+
+
+def _clone_entity_graph(template: Entity, systemic_space: SystemicSpace) -> Any:
+    instance = deepcopy(template, {id(template.systemic_space): systemic_space})
+    entities = _reachable_entities(instance)
+    identifier_map = {
+        entity.identificator.id: uuid4()
+        for entity in entities
+    }
+    _replace_graph_identifiers(instance, identifier_map)
+    for entity in entities:
+        entity.systemic_space = systemic_space
+        if isinstance(entity, SystemState):
+            entity._history_recorders.clear()
+        systemic_space.create(entity.identificator.id, entity)
+    for system in (entity for entity in entities if isinstance(entity, System)):
+        processes = tuple(system.processes.values())
+        system.processes = ProcessManager(system)
+        for process in processes:
+            system.processes[process.identificator.id] = process
+        system.SYSTEMIC_ATRIBUTES[Process] = system.processes
+    return instance
+
+
+def _register_entity_graph(root: Entity, systemic_space: SystemicSpace) -> None:
+    for entity in _reachable_entities(root):
+        entity.systemic_space = systemic_space
+        systemic_space.create(entity.identificator.id, entity)
+
+
+def _reachable_entities(root: Any) -> list[Entity]:
+    found: list[Entity] = []
+    visited: set[int] = set()
+
+    def visit(value: Any) -> None:
+        identity = id(value)
+        if identity in visited or isinstance(value, SystemicSpace):
+            return
+        visited.add(identity)
+        if isinstance(value, Entity):
+            found.append(value)
+        if isinstance(value, Mapping):
+            for key, item in value.items():
+                visit(key)
+                visit(item)
+        elif isinstance(value, (list, tuple, set, frozenset)):
+            for item in value:
+                visit(item)
+        elif isinstance(value, nx.MultiDiGraph):
+            for item in vars(value).values():
+                visit(item)
+        elif type(value).__module__ == __name__ and hasattr(value, "__dict__"):
+            for name, item in vars(value).items():
+                if name != "systemic_space":
+                    visit(item)
+
+    visit(root)
+    return found
+
+
+def _replace_graph_identifiers(root: Any, identifier_map: Mapping[UUID, UUID]) -> None:
+    visited: set[int] = set()
+
+    def replace(value: Any) -> Any:
+        if isinstance(value, UUID):
+            return identifier_map.get(value, value)
+        if isinstance(value, SystemicSpace):
+            return value
+        identity = id(value)
+        if identity in visited:
+            return value
+        visited.add(identity)
+        if isinstance(value, dict):
+            items = [(replace(key), replace(item)) for key, item in value.items()]
+            value.clear()
+            value.update(items)
+        elif isinstance(value, list):
+            value[:] = [replace(item) for item in value]
+        elif isinstance(value, set):
+            items = {replace(item) for item in value}
+            value.clear()
+            value.update(items)
+        elif isinstance(value, tuple):
+            return tuple(replace(item) for item in value)
+        elif isinstance(value, nx.MultiDiGraph):
+            for name, item in vars(value).items():
+                object.__setattr__(value, name, replace(item))
+        elif type(value).__module__ == __name__ and hasattr(value, "__dict__"):
+            for name, item in vars(value).items():
+                if name != "systemic_space":
+                    object.__setattr__(value, name, replace(item))
+        return value
+
+    replace(root)
+
+
+def _category_name(entity: Any) -> str:
+    identification = getattr(entity, "identificator", None)
+    return (
+        getattr(entity, "name", None)
+        or getattr(identification, "label", None)
+        or type(entity).__name__
+    )
+
+
+def _validate_collection(
+    expected: Mapping[Any, Any],
+    actual: Mapping[Any, Any],
+    path: str,
+    constraints: Mapping[str, CategoryConstraint],
+) -> None:
+    constraint = constraints.get(path)
+    if constraint is not None:
+        constraint.validate(actual, path)
+        return
+    expected_signature = sorted(
+        (type(item).__name__, _category_name(item)) for item in expected.values()
+    )
+    actual_signature = sorted(
+        (type(item).__name__, _category_name(item)) for item in actual.values()
+    )
+    if expected_signature != actual_signature:
+        raise ValueError(f"La composición de '{path}' no coincide con la categoría.")
+
+
+def _validate_category_composition(
+    template: System | Component,
+    instance: System | Component,
+    constraints: Mapping[str, CategoryConstraint],
+) -> None:
+    if isinstance(template, Component) and isinstance(instance, Component):
+        _validate_state_contents(
+            template.system_state,
+            instance.system_state,
+            constraints,
+        )
+        _validate_collection(
+            template.systemic_semantic_state.properties,
+            instance.systemic_semantic_state.properties,
+            "semantic_properties",
+            constraints,
+        )
+        for name, expected_property in (
+            template.systemic_semantic_state.properties.items()
+        ):
+            actual_property = instance.systemic_semantic_state.properties.get(name)
+            if (
+                actual_property is not None
+                and expected_property.value_type != actual_property.value_type
+            ):
+                raise TypeError(
+                    f"El tipo de la propiedad semántica '{name}' no coincide con la categoría."
+                )
+        _validate_collection(
+            template.processor.ports,
+            instance.processor.ports,
+            "processor_ports",
+            constraints,
+        )
+        _validate_process_collection(
+            template.processes,
+            instance.processes,
+            "processes",
+            constraints,
+        )
+        _validate_collection(
+            template.component_structure.nodes,
+            instance.component_structure.nodes,
+            "structure_nodes",
+            constraints,
+        )
+        _validate_collection(
+            template.component_structure.relations,
+            instance.component_structure.relations,
+            "structure_relations",
+            constraints,
+        )
+        if (
+            "structure_nodes" not in constraints
+            and "structure_relations" not in constraints
+            and _structure_topology_signature(template.component_structure)
+            != _structure_topology_signature(instance.component_structure)
+        ):
+            raise ValueError("La topología del componente no coincide con la categoría.")
+        return
+
+    if isinstance(template, System) and isinstance(instance, System):
+        _validate_collection(template.structures, instance.structures, "structures", constraints)
+        _validate_collection(template.states, instance.states, "states", constraints)
+        _validate_processor_collection(template, instance, constraints)
+        _validate_process_collection(
+            template.processes,
+            instance.processes,
+            "processes",
+            constraints,
+        )
+        for expected_state, actual_state in zip(
+            template.states.values(),
+            instance.states.values(),
+        ):
+            _validate_state_contents(expected_state, actual_state, constraints)
+        unmatched_structures = list(instance.structures.values())
+        for template_structure in template.structures.values():
+            matching_structure = next(
+                (
+                    structure
+                    for structure in unmatched_structures
+                    if type(structure) is type(template_structure)
+                    and _category_name(structure) == _category_name(template_structure)
+                ),
+                None,
+            )
+            if matching_structure is None:
+                continue
+            unmatched_structures.remove(matching_structure)
+            _validate_collection(
+                template_structure.nodes,
+                matching_structure.nodes,
+                "structure_nodes",
+                constraints,
+            )
+            _validate_collection(
+                template_structure.relations,
+                matching_structure.relations,
+                "structure_relations",
+                constraints,
+            )
+            if (
+                "structure_nodes" not in constraints
+                and "structure_relations" not in constraints
+                and _structure_topology_signature(template_structure)
+                != _structure_topology_signature(matching_structure)
+            ):
+                raise ValueError("La topología de la estructura no coincide con la categoría.")
+        template_components = _system_components(template)
+        instance_components = _system_components(instance)
+        _validate_collection(
+            template_components,
+            instance_components,
+            "components",
+            constraints,
+        )
+        unmatched_components = list(instance_components.values())
+        for template_component in template_components.values():
+            matching = next(
+                (
+                    component
+                    for component in unmatched_components
+                    if _category_name(component) == _category_name(template_component)
+                    and type(component) is type(template_component)
+                ),
+                None,
+            )
+            if matching is None:
+                continue
+            unmatched_components.remove(matching)
+            _validate_category_composition(
+                template_component,
+                matching,
+                constraints,
+            )
+
+
+def _system_components(system: System) -> dict[UUID, Component]:
+    components: dict[UUID, Component] = {}
+    for structure in system.structures.values():
+        components.update(structure.components)
+    return components
+
+
+def _validate_state_contents(
+    expected: SystemState,
+    actual: SystemState,
+    constraints: Mapping[str, CategoryConstraint],
+) -> None:
+    _validate_collection(
+        expected.elements,
+        actual.elements,
+        "state_elements",
+        constraints,
+    )
+    actual_by_name = {
+        _category_name(element): element for element in actual.elements.values()
+    }
+    for expected_element in expected.elements.values():
+        actual_element = actual_by_name.get(_category_name(expected_element))
+        if actual_element is None:
+            continue
+        if isinstance(expected_element, VariableElement) and isinstance(
+            actual_element,
+            VariableElement,
+        ):
+            if expected_element.constraints != actual_element.constraints:
+                raise ValueError(
+                    f"Las restricciones de '{expected_element.name}' no coinciden con la categoría."
+                )
+        elif isinstance(expected_element, DiscreteStateElement) and isinstance(
+            actual_element,
+            DiscreteStateElement,
+        ):
+            if expected_element.allowed_values != actual_element.allowed_values:
+                raise ValueError(
+                    f"Los valores permitidos de '{expected_element.name}' no coinciden con la categoría."
+                )
+        elif isinstance(expected_element, DependentExpressionElement) and isinstance(
+            actual_element,
+            DependentExpressionElement,
+        ):
+            if (
+                expected_element.expression != actual_element.expression
+                or expected_element.constraints != actual_element.constraints
+            ):
+                raise ValueError(
+                    f"La expresión '{expected_element.name}' no coincide con la categoría."
+                )
+        elif isinstance(expected_element, FunctionElement) and isinstance(
+            actual_element,
+            FunctionElement,
+        ):
+            if (
+                expected_element.arguments != actual_element.arguments
+                or expected_element.expression != actual_element.expression
+            ):
+                raise ValueError(
+                    f"La función '{expected_element.name}' no coincide con la categoría."
+                )
+
+
+def _validate_processor_collection(
+    template: System,
+    instance: System,
+    constraints: Mapping[str, CategoryConstraint],
+) -> None:
+    _validate_collection(
+        template.processors,
+        instance.processors,
+        "processors",
+        constraints,
+    )
+    unmatched = list(instance.processors.values())
+    for expected in template.processors.values():
+        actual = next(
+            (
+                processor
+                for processor in unmatched
+                if type(processor) is type(expected)
+                and _category_name(processor) == _category_name(expected)
+            ),
+            None,
+        )
+        if actual is None:
+            continue
+        unmatched.remove(actual)
+        _validate_collection(
+            expected.ports,
+            actual.ports,
+            "processor_ports",
+            constraints,
+        )
+        if (expected.system_state is None) != (actual.system_state is None):
+            raise ValueError("El estado del processor no coincide con la categoría.")
+        if expected.system_state is not None and actual.system_state is not None:
+            _validate_state_contents(expected.system_state, actual.system_state, constraints)
+
+
+def _validate_process_collection(
+    expected: Mapping[Any, Process],
+    actual: Mapping[Any, Process],
+    path: str,
+    constraints: Mapping[str, CategoryConstraint],
+) -> None:
+    _validate_collection(expected, actual, path, constraints)
+    unmatched = list(actual.values())
+    for expected_process in expected.values():
+        actual_process = next(
+            (
+                process
+                for process in unmatched
+                if type(process) is type(expected_process)
+                and _category_name(process) == _category_name(expected_process)
+            ),
+            None,
+        )
+        if actual_process is None:
+            continue
+        unmatched.remove(actual_process)
+        for attribute, rule_name in (
+            ("trigger_ids", "process_triggers"),
+            ("action_ids", "process_actions"),
+        ):
+            expected_members = {
+                identifier: expected_process.systemic_space.get(identifier)
+                for identifier in getattr(expected_process, attribute)
+            }
+            actual_members = {
+                identifier: actual_process.systemic_space.get(identifier)
+                for identifier in getattr(actual_process, attribute)
+            }
+            if any(member is None for member in expected_members.values()) or any(
+                member is None for member in actual_members.values()
+            ):
+                raise ValueError(f"{rule_name} contiene una referencia inexistente.")
+            _validate_collection(expected_members, actual_members, rule_name, constraints)
+            expected_signature = tuple(
+                _process_member_signature(member)
+                for member in expected_members.values()
+            )
+            actual_signature = tuple(
+                _process_member_signature(member)
+                for member in actual_members.values()
+            )
+            if expected_signature != actual_signature:
+                raise ValueError(
+                    f"La composición de '{rule_name}' no coincide con la categoría."
+                )
+
+
+def _process_member_signature(member: Entity) -> tuple[Any, ...]:
+    signature = []
+    for name, value in vars(member).items():
+        if name in ("systemic_space", "identificator"):
+            continue
+        if isinstance(value, UUID):
+            reference = member.systemic_space.get(value)
+            value = (
+                None
+                if reference is None
+                else (type(reference).__name__, _category_name(reference))
+            )
+        elif isinstance(value, (tuple, list)) and all(
+            isinstance(item, UUID) for item in value
+        ):
+            value = tuple(
+                None
+                if (reference := member.systemic_space.get(item)) is None
+                else (type(reference).__name__, _category_name(reference))
+                for item in value
+            )
+        signature.append((name, value))
+    return tuple(signature)
+
+
+def _structure_topology_signature(
+    structure: SystemStructure,
+) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
+    node_signatures = {
+        identifier: (type(entity).__name__, _category_name(entity))
+        for identifier, entity in structure.nodes.items()
+    }
+    nodes = tuple(sorted(node_signatures.values()))
+    relations = tuple(sorted(
+        (
+            type(relation).__name__,
+            node_signatures.get(relation.source_id),
+            node_signatures.get(relation.target_id),
+            relation.identificator.label,
+        )
+        for relation in structure.relations.values()
+    ))
+    return nodes, relations
+
+
+def _find_parameter_targets(
+    root: System | Component,
+    target_name: str,
+    scope: str,
+) -> list[Callable[[Any], None]]:
+    targets: list[tuple[set[str], Callable[[Any], None]]] = []
+
+    def add_component(component: Component, component_scope: str) -> None:
+        for element_id, element in component.system_state.elements.items():
+            if getattr(element, "name", None) != target_name:
+                continue
+            aliases = {
+                "state",
+                "states",
+                f"{component_scope}.state",
+                f"{component_scope}.states",
+            }
+            if isinstance(element, VariableElement):
+                targets.append((
+                    aliases,
+                    lambda value, state=component.system_state, item_id=element_id:
+                        state.set_value(item_id, value),
+                ))
+            elif isinstance(element, DiscreteStateElement):
+                targets.append((
+                    aliases,
+                    lambda value, state=component.system_state, item_id=element_id:
+                        state.set_discrete_value(item_id, value),
+                ))
+        for name, property in component.systemic_semantic_state.properties.items():
+            if name == target_name:
+                targets.append((
+                    {
+                        "semantic",
+                        "semantic_state",
+                        f"{component_scope}.semantic",
+                        f"{component_scope}.semantic_state",
+                    },
+                    lambda value, state=component.systemic_semantic_state, key=name:
+                        state.set_value(key, value),
+                ))
+
+    def add_state(
+        state: SystemState,
+        state_scope: str,
+        aliases: Optional[set[str]] = None,
+    ) -> None:
+        for element_id, element in state.elements.items():
+            if getattr(element, "name", None) != target_name:
+                continue
+            element_scopes = {state_scope, f"{state_scope}.elements"}
+            element_scopes.update(aliases or ())
+            if isinstance(element, VariableElement):
+                targets.append((
+                    element_scopes,
+                    lambda value, owner=state, item_id=element_id:
+                        owner.set_value(item_id, value),
+                ))
+            elif isinstance(element, DiscreteStateElement):
+                targets.append((
+                    element_scopes,
+                    lambda value, owner=state, item_id=element_id:
+                        owner.set_discrete_value(item_id, value),
+                ))
+
+    if isinstance(root, Component):
+        add_component(root, "component")
+    else:
+        for state in root.states.values():
+            add_state(
+                state,
+                f"states.{_category_name(state)}",
+                aliases={"state", "states"},
+            )
+        components = _system_components(root)
+        for component in components.values():
+            component_scope = f"components.{_category_name(component)}"
+            add_component(component, component_scope)
+
+    matching = [
+        setter
+        for scopes, setter in targets
+        if not scope or any(
+            scope == alias or scope.startswith(alias + ".") or alias.startswith(scope + ".")
+            for alias in scopes
+        )
+    ]
+    return matching
+
 
     
 # ======================================

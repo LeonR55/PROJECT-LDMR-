@@ -2,6 +2,7 @@ import unittest
 
 from core_engine.syphen import (
     Component,
+    CategoryConstraint,
     System,
     SystemicCategory,
     SystemicProperty,
@@ -70,7 +71,7 @@ class SystemicCategoryTests(unittest.TestCase):
         )
         structure.add_relation(relation.identificator.id)
         system.suscribe_systemic_description(structure.identificator.id)
-        system._simulation_time = 17.0
+        system.processes._runtime._simulation_time = 17.0
         category = SystemicCategory(system)
 
         instance = System.from_category(category)
@@ -95,8 +96,12 @@ class SystemicCategoryTests(unittest.TestCase):
         self.assertIn(copied_relation.source_id, copied_structure.nodes)
         self.assertIn(copied_relation.target_id, copied_structure.nodes)
         self.assertEqual(copied_structure.system_id, instance.identificator.id)
-        self.assertEqual(set(copied_structure.topology.nodes), {copied_component.identificator.id})
-        self.assertEqual(instance.simulation_time, 0.0)
+        self.assertEqual(
+            set(copied_structure.topology.nodes),
+            set(copied_structure.nodes),
+        )
+        self.assertEqual(len(copied_structure.nodes), 2)
+        self.assertEqual(instance.processes.simulation_time, 0.0)
         category.validate(instance)
 
     def test_semantic_property_rejects_wrong_value_type(self):
@@ -119,6 +124,38 @@ class SystemicCategoryTests(unittest.TestCase):
         extra = VariableElement(space, "extra", 1.0)
         instance.system_state.add_element(extra.identificator.id)
 
+        with self.assertRaises(ValueError):
+            category.validate(instance)
+
+    def test_category_constraints_and_parameters(self):
+        space = SystemicSpace()
+        component = Component(space)
+        level = VariableElement(space, "level", 2.0)
+        component.system_state.add_element(level.identificator.id)
+        category = SystemicCategory(
+            component,
+            constraints={
+                "state_elements": CategoryConstraint(
+                    minimum=1,
+                    maximum=2,
+                    required_names=("level",),
+                    allowed_types=(VariableElement,),
+                )
+            },
+        )
+
+        instance = category.instantiate(parameters={"state.level": 7.0})
+        instance_level = next(iter(instance.system_state.elements.values()))
+        self.assertEqual(
+            instance.system_state.read_value(instance_level.identificator.id),
+            7.0,
+        )
+
+        extra = VariableElement(space, "extra", 1.0)
+        instance.system_state.add_element(extra.identificator.id)
+        category.validate(instance)
+        too_many = VariableElement(space, "overflow", 1.0)
+        instance.system_state.add_element(too_many.identificator.id)
         with self.assertRaises(ValueError):
             category.validate(instance)
 
