@@ -54,8 +54,10 @@ class Ontology:
 
         SYSTEM_STRUCTURE = auto()
         SYSTEM_RELATION = auto()
+
         STATE_COUPLING_STRUCTURE = auto()
         STATE_COUPLING_RELATION = auto()
+
         FLOW_BUS_STRUCTURE = auto()
         FLOW_BUS_RELATION = auto()
 
@@ -140,6 +142,398 @@ class CategoryConstraint:
             expected = ", ".join(item_type.__name__ for item_type in self.allowed_types)
             raise TypeError(f"Los elementos de {subject} deben ser de tipo {expected}.")
 
+class CategoryGraphBuilder:
+
+    def clone(
+        self,
+        template: System | Component,
+        target_space: SystemicSpace,
+    ) -> System | Component:
+        instance = deepcopy(template, {id(template.systemic_space): target_space})
+        entities = self.reachable_entities(instance)
+        identifier_map = {
+            entity.identificator.id: uuid4()
+            for entity in entities
+        }
+        self.replace_identifiers(instance, identifier_map)
+        self.prepare_entities(instance, entities, target_space)
+        return instance
+
+    def reachable_entities(self, root: Any) -> list[Entity]:
+        found: list[Entity] = []
+        visited: set[int] = set()
+
+        def visit(value: Any) -> None:
+            identity = id(value)
+            if identity in visited or isinstance(value, SystemicSpace):
+                return
+            visited.add(identity)
+            if isinstance(value, Entity):
+                found.append(value)
+            if isinstance(value, Mapping):
+                for key, item in value.items():
+                    visit(key)
+                    visit(item)
+            elif isinstance(value, (list, tuple, set, frozenset)):
+                for item in value:
+                    visit(item)
+            elif isinstance(value, nx.MultiDiGraph):
+                for item in vars(value).values():
+                    visit(item)
+            elif type(value).__module__ == __name__ and hasattr(value, "__dict__"):
+                for name, item in vars(value).items():
+                    if name != "systemic_space":
+                        visit(item)
+
+        visit(root)
+        return found
+
+    def replace_identifiers(
+        self,
+        root: Any,
+        identifier_map: Mapping[UUID, UUID],
+    ) -> None:
+        visited: set[int] = set()
+
+        def replace(value: Any) -> Any:
+            if isinstance(value, UUID):
+                return identifier_map.get(value, value)
+            if isinstance(value, SystemicSpace):
+                return value
+            identity = id(value)
+            if identity in visited:
+                return value
+            visited.add(identity)
+            if isinstance(value, dict):
+                items = [(replace(key), replace(item)) for key, item in value.items()]
+                value.clear()
+                value.update(items)
+            elif isinstance(value, list):
+                value[:] = [replace(item) for item in value]
+            elif isinstance(value, set):
+                items = {replace(item) for item in value}
+                value.clear()
+                value.update(items)
+            elif isinstance(value, tuple):
+                return tuple(replace(item) for item in value)
+            elif isinstance(value, nx.MultiDiGraph):
+                for name, item in vars(value).items():
+                    object.__setattr__(value, name, replace(item))
+            elif type(value).__module__ == __name__ and hasattr(value, "__dict__"):
+                for name, item in vars(value).items():
+                    if name != "systemic_space":
+                        object.__setattr__(value, name, replace(item))
+            return value
+
+        replace(root)
+
+    def prepare_entities(
+        self,
+        root: System | Component,
+        entities: Sequence[Entity],
+        target_space: SystemicSpace,
+    ) -> None:
+        for entity in entities:
+            entity.systemic_space = target_space
+            if isinstance(entity, SystemState):
+                entity._history_recorders.clear()
+            target_space.create(entity.identificator.id, entity)
+        for system in (entity for entity in entities if isinstance(entity, System)):
+            processes = tuple(system.processes.values())
+            system.processes = ProcessManager(system)
+            for process in processes:
+                system.processes[process.identificator.id] = process
+            system.SYSTEMIC_ATRIBUTES[Process] = system.processes
+
+    def register(self, root: System | Component, target_space: SystemicSpace) -> None:
+        for entity in self.reachable_entities(root):
+            entity.systemic_space = target_space
+            target_space.create(entity.identificator.id, entity)
+
+class CategoryParameterResolver:
+
+    def apply(
+        self,
+        root: System | Component,
+        parameters: Mapping[str, Any],
+    ) -> None:
+        for parameter, value in parameters.items():
+            path = parameter.split(".")
+            target_name = path[-1]
+            scope = ".".join(path[:-1])
+            matches = self.find_targets(root, target_name, scope)
+            if not matches:
+                raise KeyError(f"No existe el parámetro '{parameter}' en la categoría.")
+            if len(matches) > 1:
+                raise ValueError(
+                    f"El parámetro '{parameter}' es ambiguo; especifique su ruta."
+                )
+            matches[0](value)
+
+    def find_targets(
+        self,
+        root: System | Component,
+        target_name: str,
+        scope: str,
+    ) -> list[Callable[[Any], None]]:
+        targets: list[tuple[set[str], Callable[[Any], None]]] = []
+
+        if isinstance(root, Component):
+            targets.extend(
+                root.category_parameter_targets(target_name, "component")
+            )
+        else:
+            targets.extend(root.category_parameter_targets(target_name))
+
+        matching = [
+            setter
+            for scopes, setter in targets
+            if not scope or any(
+                scope == alias
+                or scope.startswith(alias + ".")
+                or alias.startswith(scope + ".")
+                for alias in scopes
+            )
+        ]
+        return matching
+
+class CategoryCompositionValidator:
+
+    @staticmethod
+    def category_name(entity: Any) -> str:
+        identification = getattr(entity, "identificator", None)
+        return (
+            getattr(entity, "name", None)
+            or getattr(identification, "label", None)
+            or type(entity).__name__
+        )
+
+    def validate_collection(
+        self,
+        expected: Mapping[Any, Any],
+        actual: Mapping[Any, Any],
+        path: str,
+        constraints: Mapping[str, CategoryConstraint],
+    ) -> None:
+        constraint = constraints.get(path)
+        if constraint is not None:
+            constraint.validate(actual, path)
+            return
+        expected_signature = sorted(
+            (type(item).__name__, self.category_name(item))
+            for item in expected.values()
+        )
+        actual_signature = sorted(
+            (type(item).__name__, self.category_name(item))
+            for item in actual.values()
+        )
+        if expected_signature != actual_signature:
+            raise ValueError(f"La composición de '{path}' no coincide con la categoría.")
+
+    def validate(
+        self,
+        template: System | Component,
+        instance: System | Component,
+        constraints: Mapping[str, CategoryConstraint],
+    ) -> None:
+        if isinstance(template, Component) and isinstance(instance, Component):
+            template.category_validate_instance(instance, constraints, self)
+            return
+        if isinstance(template, System) and isinstance(instance, System):
+            template.category_validate_instance(instance, constraints, self)
+            return
+
+    def system_components(self, system: System) -> dict[UUID, Component]:
+        components: dict[UUID, Component] = {}
+        for structure in system.structures.values():
+            components.update(structure.components)
+        return components
+
+    def validate_state(
+        self,
+        expected: SystemState,
+        actual: SystemState,
+        constraints: Mapping[str, CategoryConstraint],
+    ) -> None:
+        self.validate_collection(
+            expected.elements,
+            actual.elements,
+            "state_elements",
+            constraints,
+        )
+        actual_by_name = {
+            element.name: element
+            for element in actual.elements.values()
+        }
+        for expected_element in expected.elements.values():
+            actual_element = actual_by_name.get(
+                getattr(expected_element, "name", "")
+            )
+            if actual_element is None:
+                continue
+            if isinstance(expected_element, VariableElement) and isinstance(
+                actual_element,
+                VariableElement,
+            ):
+                if expected_element.constraints != actual_element.constraints:
+                    raise ValueError(
+                        f"Las restricciones de '{expected_element.name}' no coinciden con la categoría."
+                    )
+            elif isinstance(expected_element, DiscreteStateElement) and isinstance(
+                actual_element,
+                DiscreteStateElement,
+            ):
+                if expected_element.allowed_values != actual_element.allowed_values:
+                    raise ValueError(
+                        f"Los valores permitidos de '{expected_element.name}' no coinciden con la categoría."
+                    )
+            elif isinstance(expected_element, DependentExpressionElement) and isinstance(
+                actual_element,
+                DependentExpressionElement,
+            ):
+                if (
+                    expected_element.expression != actual_element.expression
+                    or expected_element.constraints != actual_element.constraints
+                ):
+                    raise ValueError(
+                        f"La expresión '{expected_element.name}' no coincide con la categoría."
+                    )
+            elif isinstance(expected_element, FunctionElement) and isinstance(
+                actual_element,
+                FunctionElement,
+            ):
+                if (
+                    expected_element.arguments != actual_element.arguments
+                    or expected_element.expression != actual_element.expression
+                ):
+                    raise ValueError(
+                        f"La función '{expected_element.name}' no coincide con la categoría."
+                    )
+
+    def validate_structure(
+        self,
+        expected: SystemStructure,
+        actual: SystemStructure,
+        constraints: Mapping[str, CategoryConstraint],
+    ) -> None:
+        if "structure_nodes" not in constraints:
+            self.validate_collection(
+                expected.nodes,
+                actual.nodes,
+                "structure_nodes",
+                constraints,
+            )
+        if "structure_relations" not in constraints:
+            self.validate_collection(
+                expected.relations,
+                actual.relations,
+                "structure_relations",
+                constraints,
+            )
+        if (
+            "structure_nodes" not in constraints
+            and "structure_relations" not in constraints
+            and expected.category_topology_signature()
+            != actual.category_topology_signature()
+        ):
+            raise ValueError("La topología de la estructura no coincide con la categoría.")
+
+    def validate_processor(
+        self,
+        expected: SystemProcessor,
+        actual: SystemProcessor,
+        constraints: Mapping[str, CategoryConstraint],
+    ) -> None:
+        self.validate_collection(
+            expected.ports,
+            actual.ports,
+            "processor_ports",
+            constraints,
+        )
+        if (expected.system_state is None) != (actual.system_state is None):
+            raise ValueError("El estado del processor no coincide con la categoría.")
+        if expected.system_state is not None and actual.system_state is not None:
+            self.validate_state(expected.system_state, actual.system_state, constraints)
+
+    def validate_processes(
+        self,
+        expected: Mapping[Any, Process],
+        actual: Mapping[Any, Process],
+        constraints: Mapping[str, CategoryConstraint],
+    ) -> None:
+        self.validate_collection(expected, actual, "processes", constraints)
+        unmatched = list(actual.values())
+        for expected_process in expected.values():
+            actual_process = next(
+                (
+                    process
+                    for process in unmatched
+                    if type(process) is type(expected_process)
+                    and self.category_name(process) == self.category_name(expected_process)
+                ),
+                None,
+            )
+            if actual_process is None:
+                continue
+            unmatched.remove(actual_process)
+            for attribute, rule_name in (
+                ("trigger_ids", "process_triggers"),
+                ("action_ids", "process_actions"),
+            ):
+                expected_members = {
+                    identifier: expected_process.systemic_space.get(identifier)
+                    for identifier in getattr(expected_process, attribute)
+                }
+                actual_members = {
+                    identifier: actual_process.systemic_space.get(identifier)
+                    for identifier in getattr(actual_process, attribute)
+                }
+                if any(member is None for member in expected_members.values()) or any(
+                    member is None for member in actual_members.values()
+                ):
+                    raise ValueError(f"{rule_name} contiene una referencia inexistente.")
+                self.validate_collection(
+                    expected_members,
+                    actual_members,
+                    rule_name,
+                    constraints,
+                )
+                expected_signature = tuple(
+                    self.process_member_signature(member)
+                    for member in expected_members.values()
+                )
+                actual_signature = tuple(
+                    self.process_member_signature(member)
+                    for member in actual_members.values()
+                )
+                if expected_signature != actual_signature:
+                    raise ValueError(
+                        f"La composición de '{rule_name}' no coincide con la categoría."
+                    )
+
+    def process_member_signature(self, member: Entity) -> tuple[Any, ...]:
+        signature = []
+        for name, value in vars(member).items():
+            if name in ("systemic_space", "identificator"):
+                continue
+            if isinstance(value, UUID):
+                reference = member.systemic_space.get(value)
+                value = (
+                    None
+                    if reference is None
+                    else (type(reference).__name__, self.category_name(reference))
+                )
+            elif isinstance(value, (tuple, list)) and all(
+                isinstance(item, UUID) for item in value
+            ):
+                value = tuple(
+                    None
+                    if (reference := member.systemic_space.get(item)) is None
+                    else (type(reference).__name__, self.category_name(reference))
+                    for item in value
+                )
+            signature.append((name, value))
+        return tuple(signature)
 
 class SystemicCategory(Entity):
 
@@ -201,6 +595,9 @@ class SystemicCategory(Entity):
         )
         self.category_name = category_name or label or "Systemic category"
         self.constraints = dict(constraints or {})
+        self.instance_builder = CategoryGraphBuilder()
+        self.parameter_resolver = CategoryParameterResolver()
+        self.composition_validator = CategoryCompositionValidator()
 
     def instantiate(
         self,
@@ -208,10 +605,13 @@ class SystemicCategory(Entity):
         parameters: Optional[Mapping[str, Any]] = None,
     ) -> System | Component:
         target_space = systemic_space or self.systemic_space
-        instance = _clone_entity_graph(self.system_schema, SystemicSpace())
-        self._apply_parameters(instance, parameters or {})
+        instance = self.instance_builder.clone(
+            self.system_schema,
+            SystemicSpace(),
+        )
+        self.parameter_resolver.apply(instance, parameters or {})
         self.validate(instance)
-        _register_entity_graph(instance, target_space)
+        self.instance_builder.register(instance, target_space)
         instance.category = self
         return instance
 
@@ -227,7 +627,7 @@ class SystemicCategory(Entity):
             raise TypeError(
                 f"La categoría requiere {type(self.system_schema).__name__}."
             )
-        _validate_category_composition(
+        self.composition_validator.validate(
             self.system_schema,
             instance,
             self.constraints,
@@ -238,18 +638,7 @@ class SystemicCategory(Entity):
         instance: System | Component,
         parameters: Mapping[str, Any],
     ) -> None:
-        for parameter, value in parameters.items():
-            path = parameter.split(".")
-            target_name = path[-1]
-            matches = _find_parameter_targets(instance, target_name, ".".join(path[:-1]))
-            if not matches:
-                raise KeyError(f"No existe el parámetro '{parameter}' en la categoría.")
-            if len(matches) > 1:
-                raise ValueError(
-                    f"El parámetro '{parameter}' es ambiguo; especifique su ruta."
-                )
-            setter = matches[0]
-            setter(value)
+        self.parameter_resolver.apply(instance, parameters)
 
 """ ATTRIBUTES AND SEMANTIC STATES"""
 
@@ -310,6 +699,24 @@ class SystemicSemanticState(Entity):
         if property is None:
             raise KeyError(f"No existe la propiedad semántica '{name}'.")
         property.value = property.validate(value)
+
+    def category_parameter_targets(
+        self,
+        target_name: str,
+        scope: str,
+    ) -> list[tuple[set[str], Callable[[Any], None]]]:
+        if target_name not in self.properties:
+            return []
+        return [(
+            {
+                scope,
+                f"{scope}.semantic",
+                f"{scope}.semantic_state",
+                "semantic",
+                "semantic_state",
+            },
+            lambda value, name=target_name: self.set_value(name, value),
+        )]
 
     @property
     def access_state(self) -> dict[str, Any]:
@@ -525,16 +932,34 @@ class CompiledStateKernel:
             raise ValueError(
                 "La evaluación encontró un valor fuera del dominio numérico."
             ) from error
+        evaluated: dict[sym.Symbol, Any] = {}
         if len(self.compiled_symbols) == 1:
-            raw_outputs = [raw_outputs]
-        if len(raw_outputs) != len(self.compiled_symbols):
-            raise RuntimeError(
-                "El kernel compilado devolvió una cantidad inesperada de resultados."
+            array = np.asarray(raw_outputs)
+            while array.ndim > 1 and array.shape[0] == 1:
+                array = array[0]
+            scalar_input = all(
+                np.asarray(argument).ndim == 0
+                for argument in args
             )
-        evaluated = {
-            symbol: np.asarray(result)
-            for symbol, result in zip(self.compiled_symbols, raw_outputs)
-        }
+            if scalar_input and array.size == 1:
+                evaluated[self.compiled_symbols[0]] = np.asarray(array.item())
+            else:
+                evaluated[self.compiled_symbols[0]] = array
+        else:
+            try:
+                output_count = len(raw_outputs)
+            except TypeError as error:
+                raise RuntimeError(
+                    "El kernel compilado devolvió una cantidad inesperada de resultados."
+                ) from error
+            if output_count != len(self.compiled_symbols):
+                raise RuntimeError(
+                    "El kernel compilado devolvió una cantidad inesperada de resultados."
+                )
+            evaluated = {
+                symbol: np.asarray(result)
+                for symbol, result in zip(self.compiled_symbols, raw_outputs)
+            }
         for symbol, constraints in self._output_constraints.items():
             constraints.validate(evaluated[symbol], f"Resultado '{symbol.name}'")
         return {symbol: evaluated[symbol] for symbol in self.target_symbols}
@@ -595,6 +1020,35 @@ class SystemState(Entity):
                 self.expressions.append(entity_element)
             self._expressions_by_symbol[entity_element.symbol] = entity_element.expression
             self._active_kernel = None
+
+    def category_parameter_targets(
+        self,
+        target_name: str,
+        scope: str,
+    ) -> list[tuple[set[str], Callable[[Any], None]]]:
+        targets: list[tuple[set[str], Callable[[Any], None]]] = []
+        for element_id, element in self.elements.items():
+            if getattr(element, "name", None) != target_name:
+                continue
+            aliases = {
+                scope,
+                f"{scope}.elements",
+                "state",
+                "states",
+            }
+            if isinstance(element, VariableElement):
+                targets.append((
+                    aliases,
+                    lambda value, item_id=element_id:
+                        self.set_value(item_id, value),
+                ))
+            elif isinstance(element, DiscreteStateElement):
+                targets.append((
+                    aliases,
+                    lambda value, item_id=element_id:
+                        self.set_discrete_value(item_id, value),
+                ))
+        return targets
 
     def read_value(self, element: UUID) -> float:
         entity_element = self.elements.get(element)
@@ -954,12 +1408,14 @@ class SystemState(Entity):
 
 @dataclass(frozen=True)
 class TrajectorySample:
+
     simulation_time: float
     state_id: UUID
     values: Mapping[UUID, Union[float, DiscreteValue]]
 
 @dataclass(frozen=True)
 class DiscreteStateEvent:
+
     simulation_time: float
     state_id: UUID
     element_id: UUID
@@ -1106,6 +1562,7 @@ class SimulationClock:
 
 @dataclass(frozen=True)
 class ODETrajectory:
+
     times: np.ndarray
     values: dict[UUID, np.ndarray]
 
@@ -1315,6 +1772,7 @@ class TokenProcessingResult:
     processor_updates: dict[UUID, float] = field(default_factory=dict)
 
 class ProcessTriggerKind(Enum):
+
     MANUAL = auto()
     TOKEN_RECEIVED = auto()
     CONDITION = auto()
@@ -1322,11 +1780,20 @@ class ProcessTriggerKind(Enum):
     CALENDAR = auto()
 
 class ProcessValueScope(Enum):
+
+
     SYSTEM_STATE = auto()
     TOKEN_STATE = auto()
+
+    PROCESSOR_EMISSION = auto()
+    SEMANTIC_STATE = auto()
+    SYSTEMIC_STRUCTURE = auto()
+    PROCESS = auto()
+
     SIMULATION_TIME = auto()
 
 class ProcessExpressionOperator(Enum):
+
     CONSTANT = auto()
     DISCRETE_CONSTANT = auto()
     READ = auto()
@@ -1362,8 +1829,549 @@ class ProcessActionKind(Enum):
     PROPAGATE_STATE_COUPLINGS = auto()
     ADVANCE_FLOW_BUS = auto()
 
+@dataclass(frozen=True)
+class Ref:
+    scope: ProcessValueScope
+    owner_id: Optional[UUID] = None
+    key: Optional[UUID] = None
+
+    def __post_init__(self) -> None:
+        if self.scope is ProcessValueScope.SYSTEM_STATE and (
+            self.owner_id is None or self.key is None
+        ):
+            raise ValueError("SYSTEM_STATE requiere owner_id y key.")
+        if self.scope is ProcessValueScope.TOKEN_STATE and (
+            self.owner_id is not None or self.key is None
+        ):
+            raise ValueError("TOKEN_STATE requiere key y no requiere owner_id.")
+        if self.scope is ProcessValueScope.SIMULATION_TIME and (
+            self.owner_id is not None or self.key is not None
+        ):
+            raise ValueError("SIMULATION_TIME no requiere owner_id ni key.")
+
+    @classmethod
+    def from_process_value_ref(cls, reference: ProcessValueRef) -> Ref:
+        return cls(
+            scope=reference.scope,
+            owner_id=reference.state_id,
+            key=reference.element_id,
+        )
+
+@dataclass(frozen=True)
+class Change:
+    ref: Ref
+    value: StateValue
+    operation: str = "set"
+
+class ScopeAdapter(ABC):
+    def read(self, context: ExecutionContext, ref: Ref) -> StateValue:
+        raise NotImplementedError
+
+    def prepare(self, context: ExecutionContext, change: Change) -> Any:
+        raise NotImplementedError
+
+    def commit(self, context: ExecutionContext, prepared: Any) -> None:
+        raise NotImplementedError
+
+    def rollback(self, context: ExecutionContext, prepared: Any) -> None:
+        raise NotImplementedError
+
+class StateScopeAdapter(ScopeAdapter):
+    def read(self, context: ExecutionContext, ref: Ref) -> StateValue:
+        if ref.scope is ProcessValueScope.TOKEN_STATE:
+            state = context.token.charge if context.token is not None else None
+        else:
+            state = context.system.states.get(ref.owner_id)
+            if state is None:
+                for structure in context.system.structures.values():
+                    for component in structure.components.values():
+                        if component.system_state.identificator.id == ref.owner_id:
+                            state = component.system_state
+                            break
+                    if state is not None:
+                        break
+        if not isinstance(state, SystemState):
+            raise KeyError("La referencia no pertenece al sistema o al token.")
+        if ref.key is None:
+            raise ValueError("La referencia de estado carece de key.")
+        element = state.elements.get(ref.key)
+        if isinstance(element, DiscreteStateElement):
+            return state.read_discrete_value(ref.key)
+        if isinstance(element, VariableElement):
+            return state.read_value(ref.key)
+        raise KeyError("El elemento no es asignable.")
+
+    def prepare(
+        self,
+        context: ExecutionContext,
+        change: Change,
+    ) -> tuple[SystemState, dict[UUID, StateValue], dict[UUID, StateValue]]:
+        state = (
+            context.system.states.get(change.ref.owner_id)
+            if change.ref.scope is ProcessValueScope.SYSTEM_STATE
+            else context.token.charge if context.token is not None else None
+        )
+        if not isinstance(state, SystemState):
+            raise KeyError("El Change no tiene un SystemState destino.")
+        if change.ref.key is None:
+            raise ValueError("El Change carece de key.")
+        if isinstance(state.elements.get(change.ref.key), DiscreteStateElement):
+            validated = state.validate_state_updates({change.ref.key: change.value})
+        elif isinstance(state.elements.get(change.ref.key), VariableElement):
+            validated = state.validate_state_updates({change.ref.key: change.value})
+        else:
+            raise KeyError("El elemento destino no existe.")
+        snapshot = {
+            element_id: element._value
+            for element_id, element in state.elements.items()
+        }
+        return state, validated, snapshot
+
+    def commit(
+        self,
+        context: ExecutionContext,
+        prepared: tuple[SystemState, dict[UUID, StateValue], dict[UUID, StateValue]],
+    ) -> None:
+        state, validated, _snapshot = prepared
+        state._commit_state_updates(validated, record_history=False)
+
+    def rollback(
+        self,
+        context: ExecutionContext,
+        prepared: tuple[SystemState, dict[UUID, StateValue], dict[UUID, StateValue]],
+    ) -> None:
+        state, _validated, snapshot = prepared
+        for element_id, value in snapshot.items():
+            element = state.elements.get(element_id)
+            if element is not None:
+                element._value = value
+
+@dataclass(frozen=True)
+class ChangeSet:
+    read_version: int
+    changes: tuple[Change, ...] = ()
+    priority: int = 0
+
+    def merge(self, other: ChangeSet) -> ChangeSet:
+        result: dict[tuple[ProcessValueScope, Optional[UUID], Optional[UUID]], Change] = {}
+        for change in self.changes:
+            result[(change.ref.scope, change.ref.owner_id, change.ref.key)] = change
+        for change in other.changes:
+            address = (change.ref.scope, change.ref.owner_id, change.ref.key)
+            if address in result:
+                raise ValueError("Dos asignaciones distintas escriben el mismo dato.")
+            result[address] = change
+        if self.read_version != other.read_version:
+            raise ValueError("Los ChangeSets deben leer la misma versión.")
+        return ChangeSet(
+            read_version=self.read_version,
+            changes=tuple(result.values()),
+            priority=max(self.priority, other.priority),
+        )
+
+class Expr:
+    """Compatibility expression wrapper with one registered evaluation entry point."""
+
+    _operators: ClassVar[dict[ProcessExpressionOperator, Callable[..., StateValue]]] = {}
+
+    def __init__(self, expression: ProcessExpression) -> None:
+        self.expression = expression
+
+    @classmethod
+    def register(
+        cls,
+        operator: ProcessExpressionOperator,
+        adapter: Callable[..., StateValue],
+    ) -> None:
+        cls._operators[operator] = adapter
+
+    def evaluate(self, context: ExecutionContext) -> StateValue:
+        adapter = self._operators.get(self.expression.operator)
+        if adapter is not None:
+            return adapter(context, self.expression)
+        return self.expression.evaluate(
+            context.system,
+            context.token,
+            context.now,
+        )
+
+class ExecutionContext:
+    def __init__(
+        self,
+        system: System,
+        event: Optional[Any] = None,
+        token: Optional[Token] = None,
+        now: float = 0.0,
+        version: int = 0,
+        variables: Optional[Mapping[str, Any]] = None,
+    ) -> None:
+        self.system = system
+        self.event = event
+        self.token = token
+        self.now = now
+        self.version = version
+        self.variables = dict(variables or {})
+
+class Effect(ABC):
+    def prepare(self, context: ExecutionContext) -> Any:
+        raise NotImplementedError
+
+    def commit(self, context: ExecutionContext, prepared: Any) -> None:
+        raise NotImplementedError
+
+    def rollback(self, context: ExecutionContext, prepared: Any) -> None:
+        raise NotImplementedError
+
+class SetValuesEffect(Effect):
+    """Prepare and validate all state assignments as one grouped commit."""
+
+    def __init__(
+        self,
+        assignments: Sequence[tuple[str, Optional[UUID], UUID, ProcessExpression]],
+    ) -> None:
+        self.assignments = tuple(assignments)
+
+    def prepare_value(
+        self,
+        context: ExecutionContext,
+        assignment: tuple[str, Optional[UUID], UUID, ProcessExpression],
+    ) -> tuple[SystemState, UUID, StateValue]:
+        kind, owner_id, element_id, expression = assignment
+        if kind == "system":
+            state = context.system.states.get(owner_id)
+            if state is None:
+                for structure in context.system.structures.values():
+                    for component in structure.components.values():
+                        if component.system_state.identificator.id == owner_id:
+                            state = component.system_state
+                            break
+                    if state is not None:
+                        break
+        elif kind == "component":
+            component = context.system.systemic_space.get(owner_id)
+            if not isinstance(component, Component):
+                raise KeyError("component_id no corresponde a un Component.")
+            state = component.system_state
+        elif kind == "token":
+            if context.token is None or not isinstance(context.token.charge, SystemState):
+                raise RuntimeError("SET_TOKEN_VALUE requiere un token con SystemState.")
+            state = context.token.charge
+        else:
+            raise ValueError(f"Tipo de asignación desconocido: {kind}")
+        if not isinstance(state, SystemState):
+            raise KeyError("El destino de la asignación no es un SystemState.")
+        value = Expr(expression).evaluate(context)
+        return state, element_id, value
+
+    def prepare(
+        self,
+        context: ExecutionContext,
+    ) -> tuple[
+        dict[SystemState, dict[UUID, StateValue]],
+        dict[SystemState, dict[UUID, StateValue]],
+    ]:
+        updates: dict[SystemState, dict[UUID, StateValue]] = {}
+        snapshots: dict[SystemState, dict[UUID, StateValue]] = {}
+        for assignment in self.assignments:
+            state, element_id, value = self.prepare_value(context, assignment)
+            if element_id not in state.elements:
+                raise KeyError("El elemento destino no pertenece al SystemState.")
+            updates.setdefault(state, {})[element_id] = value
+            if state not in snapshots:
+                snapshots[state] = {}
+        for state, state_updates in updates.items():
+            snapshots[state] = {
+                element_id: state.elements[element_id]._value
+                for element_id in state_updates
+            }
+        return updates, snapshots
+
+    def commit(
+        self,
+        context: ExecutionContext,
+        prepared: tuple[
+            dict[SystemState, dict[UUID, StateValue]],
+            dict[SystemState, dict[UUID, StateValue]],
+        ],
+    ) -> None:
+        updates, _snapshots = prepared
+        validated_by_state = {
+            state: state.validate_state_updates(state_updates)
+            for state, state_updates in updates.items()
+        }
+        for state, validated in validated_by_state.items():
+            state._commit_state_updates(validated)
+
+    def rollback(
+        self,
+        context: ExecutionContext,
+        prepared: tuple[
+            dict[SystemState, dict[UUID, StateValue]],
+            dict[SystemState, dict[UUID, StateValue]],
+        ],
+    ) -> None:
+        _updates, snapshots = prepared
+        for state, affected in snapshots.items():
+            for element_id, value in affected.items():
+                element = state.elements.get(element_id)
+                if element is not None:
+                    element._value = value
+
+class SetStateEffect(Effect):
+    def __init__(
+        self,
+        state_id: UUID,
+        element_id: UUID,
+        expression: ProcessExpression,
+    ) -> None:
+        self.state_id = state_id
+        self.element_id = element_id
+        self.expression = expression
+
+    def prepare(self, context: ExecutionContext) -> tuple[SystemState, dict[UUID, StateValue], dict[UUID, StateValue]]:
+        state = context.system.states.get(self.state_id)
+        if state is None:
+            for structure in context.system.structures.values():
+                for component in structure.components.values():
+                    if component.system_state.identificator.id == self.state_id:
+                        state = component.system_state
+                        break
+                if state is not None:
+                    break
+        if not isinstance(state, SystemState):
+            raise KeyError("El efecto requiere un SystemState válido.")
+        value = Expr(self.expression).evaluate(context)
+        validated = state.validate_state_updates({self.element_id: value})
+        snapshot = {
+            element_id: element._value
+            for element_id, element in state.elements.items()
+        }
+        return state, validated, snapshot
+
+    def commit(
+        self,
+        context: ExecutionContext,
+        prepared: tuple[SystemState, dict[UUID, StateValue], dict[UUID, StateValue]],
+    ) -> None:
+        state, validated, _snapshot = prepared
+        state._commit_state_updates(validated, record_history=False)
+
+    def rollback(
+        self,
+        context: ExecutionContext,
+        prepared: tuple[SystemState, dict[UUID, StateValue], dict[UUID, StateValue]],
+    ) -> None:
+        state, _validated, snapshot = prepared
+        for element_id, value in snapshot.items():
+            element = state.elements.get(element_id)
+            if element is not None:
+                element._value = value
+
+class SetTokenEffect(Effect):
+    def __init__(self, element_id: UUID, expression: ProcessExpression) -> None:
+        self.element_id = element_id
+        self.expression = expression
+
+    def prepare(self, context: ExecutionContext) -> tuple[SystemState, dict[UUID, StateValue], dict[UUID, StateValue]]:
+        if context.token is None or not isinstance(context.token.charge, SystemState):
+            raise RuntimeError("SET_TOKEN_VALUE requiere un token con SystemState.")
+        state = context.token.charge
+        value = Expr(self.expression).evaluate(context)
+        validated = state.validate_state_updates({self.element_id: value})
+        snapshot = {
+            element_id: element._value
+            for element_id, element in state.elements.items()
+        }
+        return state, validated, snapshot
+
+    def commit(
+        self,
+        context: ExecutionContext,
+        prepared: tuple[SystemState, dict[UUID, StateValue], dict[UUID, StateValue]],
+    ) -> None:
+        state, validated, _snapshot = prepared
+        state._commit_state_updates(validated, record_history=False)
+
+    def rollback(
+        self,
+        context: ExecutionContext,
+        prepared: tuple[SystemState, dict[UUID, StateValue], dict[UUID, StateValue]],
+    ) -> None:
+        state, _validated, snapshot = prepared
+        for element_id, value in snapshot.items():
+            element = state.elements.get(element_id)
+            if element is not None:
+                element._value = value
+
+class SetComponentEffect(SetStateEffect):
+    def __init__(
+        self,
+        component_id: UUID,
+        element_id: UUID,
+        expression: ProcessExpression,
+    ) -> None:
+        super().__init__(component_id, element_id, expression)
+        self.component_id = component_id
+
+    def prepare(self, context: ExecutionContext) -> tuple[SystemState, dict[UUID, StateValue], dict[UUID, StateValue]]:
+        component = context.system.systemic_space.get(self.component_id)
+        if not isinstance(component, Component):
+            raise KeyError("component_id no corresponde a un Component.")
+        if not any(
+            self.component_id in structure.components
+            for structure in context.system.structures.values()
+        ):
+            raise ValueError("El Component destino debe pertenecer a una estructura del System.")
+        value = Expr(self.expression).evaluate(context)
+        state = component.system_state
+        validated = state.validate_state_updates({self.element_id: value})
+        snapshot = {
+            element_id: element._value
+            for element_id, element in state.elements.items()
+        }
+        return state, validated, snapshot
+
+class ApplyCouplingEffect(Effect):
+    def __init__(self, structure_id: UUID, relation_id: UUID) -> None:
+        self.structure_id = structure_id
+        self.relation_id = relation_id
+
+    def prepare(self, context: ExecutionContext) -> StateCouplingStructure:
+        structure = context.system.structures.get(self.structure_id)
+        if not isinstance(structure, StateCouplingStructure):
+            raise KeyError("La estructura de acoplamiento no pertenece al System.")
+        if self.relation_id not in structure.relations:
+            raise KeyError("La relación no pertenece a la estructura de acoplamiento.")
+        return structure
+
+    def commit(
+        self,
+        context: ExecutionContext,
+        prepared: StateCouplingStructure,
+    ) -> None:
+        prepared.apply_relation(self.relation_id)
+
+    def rollback(self, context: ExecutionContext, prepared: StateCouplingStructure) -> None:
+        return
+
+class PropagateCouplingsEffect(Effect):
+    def __init__(self, structure_id: UUID) -> None:
+        self.structure_id = structure_id
+
+    def prepare(self, context: ExecutionContext) -> StateCouplingStructure:
+        structure = context.system.structures.get(self.structure_id)
+        if not isinstance(structure, StateCouplingStructure):
+            raise KeyError("La estructura de acoplamiento no pertenece al System.")
+        return structure
+
+    def commit(
+        self,
+        context: ExecutionContext,
+        prepared: StateCouplingStructure,
+    ) -> None:
+        prepared.propagate()
+
+    def rollback(self, context: ExecutionContext, prepared: StateCouplingStructure) -> None:
+        return
+
+class AdvanceFlowEffect(Effect):
+    def __init__(self, structure_id: UUID, duration: float) -> None:
+        self.structure_id = structure_id
+        self.duration = duration
+
+    def prepare(self, context: ExecutionContext) -> tuple[FlowBusStructure, float]:
+        structure = context.system.structures.get(self.structure_id)
+        if not isinstance(structure, FlowBusStructure):
+            raise KeyError("El FlowBus no pertenece al System.")
+        return structure, self.duration
+
+    def commit(
+        self,
+        context: ExecutionContext,
+        prepared: tuple[FlowBusStructure, float],
+    ) -> None:
+        structure, duration = prepared
+        structure.advance(duration, now=context.now)
+
+    def rollback(self, context: ExecutionContext, prepared: tuple[FlowBusStructure, float]) -> None:
+        return
+
+class EmitTokenEffect(Effect):
+    def __init__(
+        self,
+        processor_id: UUID,
+        port_id: UUID,
+        token_id: Optional[UUID],
+    ) -> None:
+        self.processor_id = processor_id
+        self.port_id = port_id
+        self.token_id = token_id
+
+    def prepare(self, context: ExecutionContext) -> tuple[SystemProcessor, UUID, UUID]:
+        processor = context.system.processors.get(self.processor_id)
+        if processor is None or self.port_id not in processor.ports:
+            raise KeyError("El processor o port de EMIT_TOKEN no pertenece al System.")
+        token_id = self.token_id or (
+            context.token.identificator.id if context.token is not None else None
+        )
+        if token_id is None or token_id not in processor.token_deposit:
+            raise KeyError("El processor no tiene depositado el token a emitir.")
+        return processor, self.port_id, token_id
+
+    def commit(
+        self,
+        context: ExecutionContext,
+        prepared: tuple[SystemProcessor, UUID, UUID],
+    ) -> None:
+        processor, port_id, token_id = prepared
+        processor.emit_token(token_id, port_id)
+
+    def rollback(self, context: ExecutionContext, prepared: tuple[SystemProcessor, UUID, UUID]) -> None:
+        return
+
+class Step(ABC):
+    def execute(self, context: ExecutionContext) -> ChangeSet:
+        raise NotImplementedError
+
+class Do(Step):
+    def __init__(self, effects: Sequence[Effect]) -> None:
+        self.effects = tuple(effects)
+
+    def execute(self, context: ExecutionContext) -> ChangeSet:
+        prepared: list[Any] = []
+        try:
+            for effect in self.effects:
+                prepared.append(effect.prepare(context))
+            for effect, payload in zip(self.effects, prepared):
+                effect.commit(context, payload)
+        except Exception:
+            for effect, payload in reversed(tuple(zip(self.effects, prepared))):
+                effect.rollback(context, payload)
+            raise
+        return ChangeSet(read_version=context.version)
+
+class SequenceStep(Step):
+    def __init__(self, steps: Sequence[Step]) -> None:
+        self.steps = tuple(steps)
+
+    def execute(self, context: ExecutionContext) -> ChangeSet:
+        result = ChangeSet(read_version=context.version)
+        for step in self.steps:
+            result = result.merge(step.execute(context))
+        return result
+
+class Atomic(Step):
+    def __init__(self, steps: Sequence[Step]) -> None:
+        self.steps = tuple(steps)
+
+    def execute(self, context: ExecutionContext) -> ChangeSet:
+        return SequenceStep(self.steps).execute(context)
+
+
+Sequence = SequenceStep
+
 class ProcessValueRef(Entity):
-    
+
     def __init__(
         self,
         systemic_space: SystemicSpace,
@@ -1386,6 +2394,15 @@ class ProcessValueRef(Entity):
             element_id is not None or state_id is not None
         ):
             raise ValueError("SIMULATION_TIME no requiere estado ni elemento.")
+        if scope in (
+            ProcessValueScope.PROCESSOR_EMISSION,
+            ProcessValueScope.SEMANTIC_STATE,
+            ProcessValueScope.SYSTEMIC_STRUCTURE,
+            ProcessValueScope.PROCESS,
+        ):
+            raise NotImplementedError(
+                f"El alcance {scope.name} no tiene un adaptador de lectura."
+            )
         self.identificator = Identification(entity=Ontology.EntityType.PROCESS_VALUE)
         self.scope = scope
         self.element_id = element_id
@@ -1444,10 +2461,24 @@ class ProcessExpression(Entity):
                 if not np.isfinite(result):
                     raise ValueError("El tiempo del proceso debe ser finito.")
                 return float(result)
+            if reference.scope is not ProcessValueScope.SYSTEM_STATE and (
+                reference.scope is not ProcessValueScope.TOKEN_STATE
+            ):
+                raise NotImplementedError(
+                    f"El alcance {reference.scope.name} no tiene un adaptador de lectura."
+                )
             if reference.scope is ProcessValueScope.SYSTEM_STATE:
                 if reference.state_id is None:
                     raise ValueError("La referencia al estado requiere state_id.")
                 state = system.states.get(reference.state_id)
+                if state is None:
+                    for structure in system.structures.values():
+                        for component in structure.components.values():
+                            if component.system_state.identificator.id == reference.state_id:
+                                state = component.system_state
+                                break
+                        if state is not None:
+                            break
                 if state is None:
                     raise KeyError("El estado leído no pertenece al System del proceso.")
             else:
@@ -1713,6 +2744,18 @@ class Process(Entity):
         self.system_id = system_id
         self.trigger_ids: list[UUID] = []
         self.action_ids: list[UUID] = []
+        self._subscription_version: int = 0
+        self.body: Sequence = Sequence(())
+        self._body_effects: dict[str, list[Effect]] = {
+            "assignments": [],
+            "couplings": [],
+            "propagations": [],
+            "flows": [],
+            "emissions": [],
+        }
+        self._set_assignments: list[
+            tuple[str, Optional[UUID], UUID, ProcessExpression]
+        ] = []
         self.space_auto_registry()
 
     def add_trigger(self, trigger_id: UUID) -> None:
@@ -1726,10 +2769,105 @@ class Process(Entity):
         action = self.systemic_space.get(action_id)
         if not isinstance(action, ProcessAction):
             raise KeyError("    El ID indicado no es un ProcessAction.")
-        if action_id not in self.action_ids:
-            self.action_ids.append(action_id)
+        if action_id in self.action_ids:
+            return
+        self._translate_action(action)
+        self.action_ids.append(action_id)
 
-    def execute(self, trigger_id: UUID, token_id: Optional[UUID] = None, now: float = 0.0,) -> bool:
+    def _translate_action(self, action: ProcessAction) -> None:
+        expression = (
+            None
+            if action.expression_id is None
+            else self.systemic_space.get(action.expression_id)
+        )
+        if action.kind in (
+            ProcessActionKind.SET_STATE_VALUE,
+            ProcessActionKind.SET_TOKEN_VALUE,
+            ProcessActionKind.SET_COMPONENT_VALUE,
+        ):
+            if not isinstance(expression, ProcessExpression):
+                raise TypeError("Una acción SET requiere una ProcessExpression.")
+            if action.kind is ProcessActionKind.SET_STATE_VALUE:
+                if action.state_id is None or action.element_id is None:
+                    raise ValueError("SET_STATE_VALUE requiere state_id y element_id.")
+                self._set_assignments.append((
+                    "system",
+                    action.state_id,
+                    action.element_id,
+                    expression,
+                ))
+            elif action.kind is ProcessActionKind.SET_COMPONENT_VALUE:
+                if action.component_id is None or action.element_id is None:
+                    raise ValueError("SET_COMPONENT_VALUE requiere component_id y element_id.")
+                self._set_assignments.append((
+                    "component",
+                    action.component_id,
+                    action.element_id,
+                    expression,
+                ))
+            else:
+                if action.element_id is None:
+                    raise ValueError("SET_TOKEN_VALUE requiere element_id.")
+                self._set_assignments.append((
+                    "token",
+                    None,
+                    action.element_id,
+                    expression,
+                ))
+        elif action.kind is ProcessActionKind.APPLY_STATE_COUPLING:
+            if action.structure_id is None or action.relation_id is None:
+                raise ValueError("APPLY_STATE_COUPLING requiere structure_id y relation_id.")
+            self._body_effects["couplings"].append(
+                ApplyCouplingEffect(action.structure_id, action.relation_id)
+            )
+        elif action.kind is ProcessActionKind.PROPAGATE_STATE_COUPLINGS:
+            if action.structure_id is None:
+                raise ValueError("PROPAGATE_STATE_COUPLINGS requiere structure_id.")
+            self._body_effects["propagations"].append(
+                PropagateCouplingsEffect(action.structure_id)
+            )
+        elif action.kind is ProcessActionKind.ADVANCE_FLOW_BUS:
+            if action.structure_id is None or action.duration is None:
+                raise ValueError("ADVANCE_FLOW_BUS requiere structure_id y duration.")
+            self._body_effects["flows"].append(
+                AdvanceFlowEffect(action.structure_id, action.duration)
+            )
+        elif action.kind is ProcessActionKind.EMIT_TOKEN:
+            if action.processor_id is None or action.port_id is None:
+                raise ValueError("EMIT_TOKEN requiere processor_id y port_id.")
+            self._body_effects["emissions"].append(
+                EmitTokenEffect(
+                    action.processor_id,
+                    action.port_id,
+                    action.token_id,
+                )
+            )
+        else:
+            raise ValueError(f"La acción {action.kind.name} no tiene traducción.")
+        ordered_effect_groups: list[Step] = []
+        if self._set_assignments:
+            ordered_effect_groups.append(
+                Do((SetValuesEffect(tuple(self._set_assignments)),))
+            )
+        for phase in (
+            "couplings",
+            "propagations",
+            "flows",
+            "emissions",
+        ):
+            if self._body_effects[phase]:
+                ordered_effect_groups.append(
+                    Do(tuple(self._body_effects[phase]))
+                )
+        self.body = SequenceStep(tuple(ordered_effect_groups))
+
+    def execute(
+        self,
+        trigger_id: UUID,
+        token_id: Optional[UUID] = None,
+        now: float = 0.0,
+        condition_result: Optional[bool] = None,
+    ) -> bool:
 
         system = self.systemic_space.get(self.system_id)
         trigger = self.systemic_space.get(trigger_id)
@@ -1757,126 +2895,91 @@ class Process(Entity):
             condition = self.systemic_space.get(trigger.condition_id)
             if not isinstance(condition, ProcessCondition):
                 raise TypeError("condition_id debe referir a ProcessCondition.")
-            if not condition.evaluate(system, token, now):
+            active = (
+                condition_result
+                if condition_result is not None
+                else condition.evaluate(system, token, now)
+            )
+            if not active:
                 return False
 
-        updates: dict[SystemState, dict[UUID, StateValue]] = {}
-        emissions: list[tuple[SystemProcessor, UUID, UUID]] = []
-        coupling_actions: list[tuple[StateCouplingStructure, UUID]] = []
-        propagation_actions: list[StateCouplingStructure] = []
-        flow_actions: list[tuple[FlowBusStructure, float]] = []
-        
-        for action_id in self.action_ids:
-            action = self.systemic_space.get(action_id)
-            if not isinstance(action, ProcessAction):
-                raise TypeError("Process contiene una acción inválida.")
-            if action.kind in (
-                ProcessActionKind.SET_STATE_VALUE,
-                ProcessActionKind.SET_TOKEN_VALUE,
-                ProcessActionKind.SET_COMPONENT_VALUE,
-            ):
-
-                if action.expression_id is None or action.element_id is None:
-                    raise ValueError("Una acción SET requiere expression_id y element_id.")
-                expression = self.systemic_space.get(action.expression_id)
-                if not isinstance(expression, ProcessExpression):
-                    raise TypeError("expression_id debe referir a ProcessExpression.")
-                if action.kind is ProcessActionKind.SET_STATE_VALUE:
-                    if action.state_id is None:
-                        raise ValueError("SET_STATE_VALUE requiere state_id.")
-                    state = system.states.get(action.state_id)
-                    if state is None:
-                        raise KeyError("El estado destino no pertenece al System.")
-                elif action.kind is ProcessActionKind.SET_COMPONENT_VALUE:
-                    if action.component_id is None:
-                        raise ValueError("SET_COMPONENT_VALUE requiere component_id.")
-                    component = self.systemic_space.get(action.component_id)
-                    if not isinstance(component, Component):
-                        raise KeyError("component_id no corresponde a un Component.")
-                    if not any(
-                        action.component_id in structure.components
-                        for structure in system.structures.values()
-                    ):
-                        raise ValueError(
-                            "El Component destino debe pertenecer a una estructura del System."
-                        )
-                    state = component.system_state
-                else:
-                    if token is None or not isinstance(token.charge, SystemState):
-                        raise RuntimeError("SET_TOKEN_VALUE requiere un token con SystemState.")
-                    state = token.charge
-                value = expression.evaluate(system, token, now)
-                updates.setdefault(state, {})[action.element_id] = value
-            elif action.kind is ProcessActionKind.APPLY_STATE_COUPLING:
-                if action.structure_id is None or action.relation_id is None:
-                    raise ValueError(
-                        "APPLY_STATE_COUPLING requiere structure_id y relation_id."
-                    )
-                structure = system.structures.get(action.structure_id)
-                if not isinstance(structure, StateCouplingStructure):
-                    raise KeyError(
-                        "La estructura de acoplamiento no pertenece al System."
-                    )
-                if action.relation_id not in structure.relations:
-                    raise KeyError(
-                        "La relación no pertenece a la estructura de acoplamiento."
-                    )
-                coupling_actions.append((structure, action.relation_id))
-            elif action.kind is ProcessActionKind.PROPAGATE_STATE_COUPLINGS:
-                
-                if action.structure_id is None:
-                    raise ValueError(
-                        "PROPAGATE_STATE_COUPLINGS requiere structure_id."
-                    )
-                structure = system.structures.get(action.structure_id)
-                if not isinstance(structure, StateCouplingStructure):
-                    raise KeyError(
-                        "La estructura de acoplamiento no pertenece al System."
-                    )
-                propagation_actions.append(structure)
-            elif action.kind is ProcessActionKind.ADVANCE_FLOW_BUS:
-                if action.structure_id is None or action.duration is None:
-                    raise ValueError(
-                        "ADVANCE_FLOW_BUS requiere structure_id y duration."
-                    )
-                structure = system.structures.get(action.structure_id)
-                if not isinstance(structure, FlowBusStructure):
-                    raise KeyError("El FlowBus no pertenece al System.")
-                flow_actions.append((structure, action.duration))
-            else:
-                if action.processor_id is None or action.port_id is None:
-                    raise ValueError("EMIT_TOKEN requiere processor_id y port_id.")
-                processor = system.processors.get(action.processor_id)
-                if processor is None or action.port_id not in processor.ports:
-                    raise KeyError("El processor o port de EMIT_TOKEN no pertenece al System.")
-                emitted_token_id = action.token_id or token_id
-                if emitted_token_id is None:
-                    raise ValueError("EMIT_TOKEN requiere token_id o un token activador.")
-                if emitted_token_id not in processor.token_deposit:
-                    raise KeyError("El processor no tiene depositado el token a emitir.")
-                emissions.append((processor, action.port_id, emitted_token_id))
-
-        emission_token_ids = [token_id for _, _, token_id in emissions]
-        if len(emission_token_ids) != len(set(emission_token_ids)):
+        emission_ids: list[UUID] = []
+        for effect in self._body_effects["emissions"]:
+            if isinstance(effect, EmitTokenEffect):
+                emission_id = effect.token_id or (
+                    token.identificator.id if token is not None else None
+                )
+                if emission_id is not None:
+                    emission_ids.append(emission_id)
+        if len(emission_ids) != len(set(emission_ids)):
             raise ValueError("Un Process no puede emitir el mismo token más de una vez.")
 
-        validated_updates = {
-            state: state.validate_state_updates(state_updates)
-            for state, state_updates in updates.items()
+        states_to_restore: dict[SystemState, dict[UUID, Any]] = {}
+        for state in tuple(system.states.values()) + tuple(
+            component.system_state
+            for structure in system.structures.values()
+            for component in structure.components.values()
+        ):
+            if state not in states_to_restore:
+                states_to_restore[state] = {
+                    element_id: element._value
+                    for element_id, element in state.elements.items()
+                }
+        if isinstance(token, Token) and isinstance(token.charge, SystemState):
+            if token.charge not in states_to_restore:
+                states_to_restore[token.charge] = {
+                    element_id: element._value
+                    for element_id, element in token.charge.elements.items()
+                }
+
+        processor_deposits = {
+            processor.identificator.id: dict(processor.token_deposit)
+            for processor in system.processors.values()
         }
+        processor_ports = {
+            processor.identificator.id: {
+                port_id: dict(port.token_queue)
+                for port_id, port in processor.ports.items()
+            }
+            for processor in system.processors.values()
+        }
+        history = system.processes.history
+        history_samples = (
+            None if history is None else tuple(history.samples)
+        )
+        history_events = (
+            None if history is None else tuple(history.discrete_events)
+        )
 
-        for state, state_updates in validated_updates.items():
-            state._commit_state_updates(state_updates)
-        for structure, relation_id in coupling_actions:
-            structure.apply_relation(relation_id)
-        for structure in propagation_actions:
-            structure.propagate()
-        for structure, duration in flow_actions:
-            structure.advance(duration, now=now)
-        for processor, port_id, emitted_token_id in emissions:
-            processor.emit_token(emitted_token_id, port_id)
+        try:
+            context = ExecutionContext(
+                system=system,
+                token=token,
+                now=now,
+                variables={"trigger_id": trigger_id},
+            )
+            self.body.execute(context)
+        except Exception:
+            for state, element_values in states_to_restore.items():
+                for element_id, value in element_values.items():
+                    element = state.elements.get(element_id)
+                    if element is not None:
+                        element._value = value
+            for processor_id, deposited in processor_deposits.items():
+                processor = system.processors.get(processor_id)
+                if processor is not None:
+                    processor.token_deposit.clear()
+                    processor.token_deposit.update(deposited)
+                    for port_id, queued in processor_ports[processor_id].items():
+                        port = processor.ports.get(port_id)
+                        if port is not None:
+                            port.token_queue.clear()
+                            port.token_queue.update(queued)
+            if history is not None:
+                history.samples[:] = history_samples or ()
+                history.discrete_events[:] = history_events or ()
+            raise
         return True
-
 
 class ProcessHistory:
     def __init__(
@@ -1949,7 +3052,6 @@ class ProcessHistory:
                 lambda: self._runtime.simulation_time,
             )
 
-
 class SimulationRuntime:
     def __init__(
         self,
@@ -1960,6 +3062,10 @@ class SimulationRuntime:
         self._processes = processes
         self._simpy_environment: Optional[sim.Environment] = None
         self._simpy_scheduled: set[tuple[UUID, UUID]] = set()
+        self._simpy_processes: dict[
+            tuple[UUID, UUID],
+            Any,
+        ] = {}
         self._condition_edges: dict[tuple[UUID, UUID], bool] = {}
         self._condition_poll_scheduled = False
         self._condition_poll_interval: Optional[float] = None
@@ -2031,7 +3137,16 @@ class SimulationRuntime:
                     self._condition_edges[edge_key] = active
                     if not active or previous:
                         continue
-                if process.execute(trigger_id, token_id=token_id, now=now):
+                if process.execute(
+                    trigger_id,
+                    token_id=token_id,
+                    now=now,
+                    condition_result=(
+                        active
+                        if kind is ProcessTriggerKind.CONDITION
+                        else None
+                    ),
+                ):
                     executed += 1
         return executed
 
@@ -2041,7 +3156,22 @@ class SimulationRuntime:
             now=now,
         )
 
-    def run_simpy(
+    def cancel_process(self, process_id: UUID) -> None:
+        for key in tuple(self._simpy_processes):
+            scheduled_process_id, _trigger_id = key
+            if scheduled_process_id != process_id:
+                continue
+            self._simpy_processes.pop(key)
+            self._simpy_scheduled.discard(key)
+
+    def resubscribe_process(self, process: Process) -> None:
+        process._subscription_version += 1
+        for key in tuple(self._simpy_scheduled):
+            if key[0] == process.identificator.id:
+                self._simpy_scheduled.discard(key)
+                self._simpy_processes.pop(key, None)
+
+    def run_simpy (
         self,
         until: float,
         environment: Optional[sim.Environment] = None,
@@ -2053,7 +3183,11 @@ class SimulationRuntime:
         if not np.isfinite(condition_interval) or condition_interval <= 0:
             raise ValueError("condition_interval debe ser finito y positivo.")
         if environment is None:
-            environment = sim.Environment()
+            environment = (
+                self._simpy_environment
+                if self._simpy_environment is not None
+                else sim.Environment()
+            )
         requested_clock = (
             SimulationClock(calendar_origin)
             if calendar_origin is not None
@@ -2071,6 +3205,7 @@ class SimulationRuntime:
         if environment is not self._simpy_environment:
             self._simpy_environment = environment
             self._simpy_scheduled.clear()
+            self._simpy_processes.clear()
             self._condition_edges.clear()
             self._condition_poll_scheduled = False
             self._condition_poll_interval = None
@@ -2134,16 +3269,23 @@ class SimulationRuntime:
             interval: float,
             initial_delay: float,
         ) -> Any:
+            process_version = process._subscription_version
             yield environment.timeout(initial_delay)
             while True:
+                if process.identificator.id not in self._processes:
+                    return
+                if process._subscription_version != process_version:
+                    return
                 process.execute(trigger_id, now=environment.now)
                 yield environment.timeout(interval)
 
         for process, trigger_id, interval, initial_delay in scheduled_intervals:
-            environment.process(
+            scheduled_process = environment.process(
                 repeat(process, trigger_id, interval, initial_delay)
             )
-            self._simpy_scheduled.add((process.identificator.id, trigger_id))
+            key = (process.identificator.id, trigger_id)
+            self._simpy_scheduled.add(key)
+            self._simpy_processes[key] = scheduled_process
         for process, trigger_id, delay in scheduled_calendar:
 
             def at_calendar_time(
@@ -2151,16 +3293,23 @@ class SimulationRuntime:
                 scheduled_trigger_id: UUID,
                 scheduled_delay: float,
             ) -> Any:
+                process_version = scheduled_process._subscription_version
                 yield environment.timeout(scheduled_delay)
+                if scheduled_process.identificator.id not in self._processes:
+                    return
+                if scheduled_process._subscription_version != process_version:
+                    return
                 scheduled_process.execute(
                     scheduled_trigger_id,
                     now=environment.now,
                 )
 
-            environment.process(
+            scheduled_process = environment.process(
                 at_calendar_time(process, trigger_id, delay)
             )
-            self._simpy_scheduled.add((process.identificator.id, trigger_id))
+            key = (process.identificator.id, trigger_id)
+            self._simpy_scheduled.add(key)
+            self._simpy_processes[key] = scheduled_process
         if has_condition_triggers and not self._condition_poll_scheduled:
             self._condition_poll_interval = float(condition_interval)
 
@@ -2174,7 +3323,6 @@ class SimulationRuntime:
         environment.run(until=until)
         self._simulation_time = float(environment.now)
         return environment
-
 
 class ProcessManager(MutableMapping[UUID, Process]):
     def __init__(self, system: System) -> None:
@@ -2193,9 +3341,14 @@ class ProcessManager(MutableMapping[UUID, Process]):
             raise ValueError("La clave debe coincidir con el ID del Process.")
         if process.system_id != self._system.identificator.id:
             raise ValueError("El Process fue declarado para otro System.")
+        self._runtime.resubscribe_process(process)
         self._items[process_id] = process
 
     def __delitem__(self, process_id: UUID) -> None:
+        process = self._items.get(process_id)
+        if process is not None:
+            process._subscription_version += 1
+        self._runtime.cancel_process(process_id)
         del self._items[process_id]
 
     def __iter__(self) -> Iterator[UUID]:
@@ -2602,6 +3755,66 @@ class Component(Entity):
 
         self.system : Optional[System] = System(systemic_space = systemic_space) if is_system else None
 
+    def category_parameter_targets(
+        self,
+        target_name: str,
+        component_scope: str,
+    ) -> list[tuple[set[str], Callable[[Any], None]]]:
+        targets = self.system_state.category_parameter_targets(
+            target_name,
+            component_scope,
+        )
+        targets.extend(
+            self.systemic_semantic_state.category_parameter_targets(
+                target_name,
+                component_scope,
+            )
+        )
+        return targets
+
+    def category_validate_instance(
+        self,
+        instance: Component,
+        constraints: Mapping[str, CategoryConstraint],
+        validator: CategoryCompositionValidator,
+    ) -> None:
+        validator.validate_state(
+            self.system_state,
+            instance.system_state,
+            constraints,
+        )
+        validator.validate_collection(
+            self.systemic_semantic_state.properties,
+            instance.systemic_semantic_state.properties,
+            "semantic_properties",
+            constraints,
+        )
+        for name, expected_property in self.systemic_semantic_state.properties.items():
+            actual_property = instance.systemic_semantic_state.properties.get(name)
+            if (
+                actual_property is not None
+                and expected_property.value_type != actual_property.value_type
+            ):
+                raise TypeError(
+                    f"El tipo de la propiedad semántica '{name}' no coincide con la categoría."
+                )
+        validator.validate_collection(
+            self.processor.ports,
+            instance.processor.ports,
+            "processor_ports",
+            constraints,
+        )
+        validator.validate_processes(
+            self.processes,
+            instance.processes,
+            constraints,
+        )
+        validator.validate_structure(
+            self.component_structure,
+            instance.component_structure,
+            constraints,
+        )
+
     @classmethod
     def from_category(
         cls,
@@ -2656,6 +3869,34 @@ class SystemStructure(Entity):
         self.components : dict[UUID, Component] = {}
         self.relations: dict[UUID, SystemRelation] = {}
         self.topology : nx.MultiDiGraph = nx.MultiDiGraph()
+
+    def category_topology_signature(
+        self,
+    ) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
+        node_signatures = {
+            identifier: (type(entity).__name__, self._category_name(entity))
+            for identifier, entity in self.nodes.items()
+        }
+        nodes = tuple(sorted(node_signatures.values()))
+        relations = tuple(sorted(
+            (
+                type(relation).__name__,
+                node_signatures.get(relation.source_id),
+                node_signatures.get(relation.target_id),
+                relation.identificator.label,
+            )
+            for relation in self.relations.values()
+        ))
+        return nodes, relations
+
+    @staticmethod
+    def _category_name(entity: Any) -> str:
+        identification = getattr(entity, "identificator", None)
+        return (
+            getattr(entity, "name", None)
+            or getattr(identification, "label", None)
+            or type(entity).__name__
+        )
 
     def bind_to_system(self, system_id: UUID) -> None:
         system = self.systemic_space.get(system_id)
@@ -3360,6 +4601,141 @@ class System(Entity):
             Process: self.processes,
         }
 
+    def category_parameter_targets(
+        self,
+        target_name: str,
+        scope: str = "system",
+    ) -> list[tuple[set[str], Callable[[Any], None]]]:
+        targets: list[tuple[set[str], Callable[[Any], None]]] = []
+        for state in self.states.values():
+            targets.extend(
+                state.category_parameter_targets(target_name, "state")
+            )
+        for component in self.category_components().values():
+            component_scope = (
+                f"components.{component.identificator.label or 'Component'}"
+            )
+            targets.extend(
+                component.category_parameter_targets(
+                    target_name,
+                    component_scope,
+                )
+            )
+        return targets
+
+    def category_components(self) -> dict[UUID, Component]:
+        components: dict[UUID, Component] = {}
+        for structure in self.structures.values():
+            components.update(structure.components)
+        return components
+
+    def category_validate_instance(
+        self,
+        instance: System,
+        constraints: Mapping[str, CategoryConstraint],
+        validator: CategoryCompositionValidator,
+    ) -> None:
+        validator.validate_collection(
+            self.structures,
+            instance.structures,
+            "structures",
+            constraints,
+        )
+        validator.validate_collection(
+            self.states,
+            instance.states,
+            "states",
+            constraints,
+        )
+        validator.validate_collection(
+            self.processors,
+            instance.processors,
+            "processors",
+            constraints,
+        )
+        unmatched_processors = list(instance.processors.values())
+        for expected_processor in self.processors.values():
+            actual_processor = next(
+                (
+                    processor
+                    for processor in unmatched_processors
+                    if type(processor) is type(expected_processor)
+                    and validator.category_name(processor)
+                    == validator.category_name(expected_processor)
+                ),
+                None,
+            )
+            if actual_processor is None:
+                continue
+            unmatched_processors.remove(actual_processor)
+            validator.validate_processor(
+                expected_processor,
+                actual_processor,
+                constraints,
+            )
+        validator.validate_processes(
+            self.processes,
+            instance.processes,
+            constraints,
+        )
+        for expected_state, actual_state in zip(
+            self.states.values(),
+            instance.states.values(),
+        ):
+            validator.validate_state(
+                expected_state,
+                actual_state,
+                constraints,
+            )
+        unmatched_structures = list(instance.structures.values())
+        for expected_structure in self.structures.values():
+            actual_structure = next(
+                (
+                    structure
+                    for structure in unmatched_structures
+                    if type(structure) is type(expected_structure)
+                    and validator.category_name(structure)
+                    == validator.category_name(expected_structure)
+                ),
+                None,
+            )
+            if actual_structure is None:
+                continue
+            unmatched_structures.remove(actual_structure)
+            validator.validate_structure(
+                expected_structure,
+                actual_structure,
+                constraints,
+            )
+        template_components = self.category_components()
+        instance_components = instance.category_components()
+        validator.validate_collection(
+            template_components,
+            instance_components,
+            "components",
+            constraints,
+        )
+        unmatched_components = list(instance_components.values())
+        for template_component in template_components.values():
+            actual_component = next(
+                (
+                    component
+                    for component in unmatched_components
+                    if validator.category_name(component)
+                    == validator.category_name(template_component)
+                    and type(component) is type(template_component)
+                ),
+                None,
+            )
+            if actual_component is None:
+                continue
+            unmatched_components.remove(actual_component)
+            template_component.category_validate_instance(
+                actual_component,
+                constraints,
+                validator,
+            )
+
     @classmethod
     def from_category(
         cls,
@@ -3494,559 +4870,7 @@ class SystemicSpace:
         raise KeyError(f"Entity with ID {ID} in any source")
 
 
-def _clone_entity_graph(template: Entity, systemic_space: SystemicSpace) -> Any:
-    instance = deepcopy(template, {id(template.systemic_space): systemic_space})
-    entities = _reachable_entities(instance)
-    identifier_map = {
-        entity.identificator.id: uuid4()
-        for entity in entities
-    }
-    _replace_graph_identifiers(instance, identifier_map)
-    for entity in entities:
-        entity.systemic_space = systemic_space
-        if isinstance(entity, SystemState):
-            entity._history_recorders.clear()
-        systemic_space.create(entity.identificator.id, entity)
-    for system in (entity for entity in entities if isinstance(entity, System)):
-        processes = tuple(system.processes.values())
-        system.processes = ProcessManager(system)
-        for process in processes:
-            system.processes[process.identificator.id] = process
-        system.SYSTEMIC_ATRIBUTES[Process] = system.processes
-    return instance
-
-
-def _register_entity_graph(root: Entity, systemic_space: SystemicSpace) -> None:
-    for entity in _reachable_entities(root):
-        entity.systemic_space = systemic_space
-        systemic_space.create(entity.identificator.id, entity)
-
-
-def _reachable_entities(root: Any) -> list[Entity]:
-    found: list[Entity] = []
-    visited: set[int] = set()
-
-    def visit(value: Any) -> None:
-        identity = id(value)
-        if identity in visited or isinstance(value, SystemicSpace):
-            return
-        visited.add(identity)
-        if isinstance(value, Entity):
-            found.append(value)
-        if isinstance(value, Mapping):
-            for key, item in value.items():
-                visit(key)
-                visit(item)
-        elif isinstance(value, (list, tuple, set, frozenset)):
-            for item in value:
-                visit(item)
-        elif isinstance(value, nx.MultiDiGraph):
-            for item in vars(value).values():
-                visit(item)
-        elif type(value).__module__ == __name__ and hasattr(value, "__dict__"):
-            for name, item in vars(value).items():
-                if name != "systemic_space":
-                    visit(item)
-
-    visit(root)
-    return found
-
-
-def _replace_graph_identifiers(root: Any, identifier_map: Mapping[UUID, UUID]) -> None:
-    visited: set[int] = set()
-
-    def replace(value: Any) -> Any:
-        if isinstance(value, UUID):
-            return identifier_map.get(value, value)
-        if isinstance(value, SystemicSpace):
-            return value
-        identity = id(value)
-        if identity in visited:
-            return value
-        visited.add(identity)
-        if isinstance(value, dict):
-            items = [(replace(key), replace(item)) for key, item in value.items()]
-            value.clear()
-            value.update(items)
-        elif isinstance(value, list):
-            value[:] = [replace(item) for item in value]
-        elif isinstance(value, set):
-            items = {replace(item) for item in value}
-            value.clear()
-            value.update(items)
-        elif isinstance(value, tuple):
-            return tuple(replace(item) for item in value)
-        elif isinstance(value, nx.MultiDiGraph):
-            for name, item in vars(value).items():
-                object.__setattr__(value, name, replace(item))
-        elif type(value).__module__ == __name__ and hasattr(value, "__dict__"):
-            for name, item in vars(value).items():
-                if name != "systemic_space":
-                    object.__setattr__(value, name, replace(item))
-        return value
-
-    replace(root)
-
-
-def _category_name(entity: Any) -> str:
-    identification = getattr(entity, "identificator", None)
-    return (
-        getattr(entity, "name", None)
-        or getattr(identification, "label", None)
-        or type(entity).__name__
-    )
-
-
-def _validate_collection(
-    expected: Mapping[Any, Any],
-    actual: Mapping[Any, Any],
-    path: str,
-    constraints: Mapping[str, CategoryConstraint],
-) -> None:
-    constraint = constraints.get(path)
-    if constraint is not None:
-        constraint.validate(actual, path)
-        return
-    expected_signature = sorted(
-        (type(item).__name__, _category_name(item)) for item in expected.values()
-    )
-    actual_signature = sorted(
-        (type(item).__name__, _category_name(item)) for item in actual.values()
-    )
-    if expected_signature != actual_signature:
-        raise ValueError(f"La composición de '{path}' no coincide con la categoría.")
-
-
-def _validate_category_composition(
-    template: System | Component,
-    instance: System | Component,
-    constraints: Mapping[str, CategoryConstraint],
-) -> None:
-    if isinstance(template, Component) and isinstance(instance, Component):
-        _validate_state_contents(
-            template.system_state,
-            instance.system_state,
-            constraints,
-        )
-        _validate_collection(
-            template.systemic_semantic_state.properties,
-            instance.systemic_semantic_state.properties,
-            "semantic_properties",
-            constraints,
-        )
-        for name, expected_property in (
-            template.systemic_semantic_state.properties.items()
-        ):
-            actual_property = instance.systemic_semantic_state.properties.get(name)
-            if (
-                actual_property is not None
-                and expected_property.value_type != actual_property.value_type
-            ):
-                raise TypeError(
-                    f"El tipo de la propiedad semántica '{name}' no coincide con la categoría."
-                )
-        _validate_collection(
-            template.processor.ports,
-            instance.processor.ports,
-            "processor_ports",
-            constraints,
-        )
-        _validate_process_collection(
-            template.processes,
-            instance.processes,
-            "processes",
-            constraints,
-        )
-        _validate_collection(
-            template.component_structure.nodes,
-            instance.component_structure.nodes,
-            "structure_nodes",
-            constraints,
-        )
-        _validate_collection(
-            template.component_structure.relations,
-            instance.component_structure.relations,
-            "structure_relations",
-            constraints,
-        )
-        if (
-            "structure_nodes" not in constraints
-            and "structure_relations" not in constraints
-            and _structure_topology_signature(template.component_structure)
-            != _structure_topology_signature(instance.component_structure)
-        ):
-            raise ValueError("La topología del componente no coincide con la categoría.")
-        return
-
-    if isinstance(template, System) and isinstance(instance, System):
-        _validate_collection(template.structures, instance.structures, "structures", constraints)
-        _validate_collection(template.states, instance.states, "states", constraints)
-        _validate_processor_collection(template, instance, constraints)
-        _validate_process_collection(
-            template.processes,
-            instance.processes,
-            "processes",
-            constraints,
-        )
-        for expected_state, actual_state in zip(
-            template.states.values(),
-            instance.states.values(),
-        ):
-            _validate_state_contents(expected_state, actual_state, constraints)
-        unmatched_structures = list(instance.structures.values())
-        for template_structure in template.structures.values():
-            matching_structure = next(
-                (
-                    structure
-                    for structure in unmatched_structures
-                    if type(structure) is type(template_structure)
-                    and _category_name(structure) == _category_name(template_structure)
-                ),
-                None,
-            )
-            if matching_structure is None:
-                continue
-            unmatched_structures.remove(matching_structure)
-            _validate_collection(
-                template_structure.nodes,
-                matching_structure.nodes,
-                "structure_nodes",
-                constraints,
-            )
-            _validate_collection(
-                template_structure.relations,
-                matching_structure.relations,
-                "structure_relations",
-                constraints,
-            )
-            if (
-                "structure_nodes" not in constraints
-                and "structure_relations" not in constraints
-                and _structure_topology_signature(template_structure)
-                != _structure_topology_signature(matching_structure)
-            ):
-                raise ValueError("La topología de la estructura no coincide con la categoría.")
-        template_components = _system_components(template)
-        instance_components = _system_components(instance)
-        _validate_collection(
-            template_components,
-            instance_components,
-            "components",
-            constraints,
-        )
-        unmatched_components = list(instance_components.values())
-        for template_component in template_components.values():
-            matching = next(
-                (
-                    component
-                    for component in unmatched_components
-                    if _category_name(component) == _category_name(template_component)
-                    and type(component) is type(template_component)
-                ),
-                None,
-            )
-            if matching is None:
-                continue
-            unmatched_components.remove(matching)
-            _validate_category_composition(
-                template_component,
-                matching,
-                constraints,
-            )
-
-
-def _system_components(system: System) -> dict[UUID, Component]:
-    components: dict[UUID, Component] = {}
-    for structure in system.structures.values():
-        components.update(structure.components)
-    return components
-
-
-def _validate_state_contents(
-    expected: SystemState,
-    actual: SystemState,
-    constraints: Mapping[str, CategoryConstraint],
-) -> None:
-    _validate_collection(
-        expected.elements,
-        actual.elements,
-        "state_elements",
-        constraints,
-    )
-    actual_by_name = {
-        _category_name(element): element for element in actual.elements.values()
-    }
-    for expected_element in expected.elements.values():
-        actual_element = actual_by_name.get(_category_name(expected_element))
-        if actual_element is None:
-            continue
-        if isinstance(expected_element, VariableElement) and isinstance(
-            actual_element,
-            VariableElement,
-        ):
-            if expected_element.constraints != actual_element.constraints:
-                raise ValueError(
-                    f"Las restricciones de '{expected_element.name}' no coinciden con la categoría."
-                )
-        elif isinstance(expected_element, DiscreteStateElement) and isinstance(
-            actual_element,
-            DiscreteStateElement,
-        ):
-            if expected_element.allowed_values != actual_element.allowed_values:
-                raise ValueError(
-                    f"Los valores permitidos de '{expected_element.name}' no coinciden con la categoría."
-                )
-        elif isinstance(expected_element, DependentExpressionElement) and isinstance(
-            actual_element,
-            DependentExpressionElement,
-        ):
-            if (
-                expected_element.expression != actual_element.expression
-                or expected_element.constraints != actual_element.constraints
-            ):
-                raise ValueError(
-                    f"La expresión '{expected_element.name}' no coincide con la categoría."
-                )
-        elif isinstance(expected_element, FunctionElement) and isinstance(
-            actual_element,
-            FunctionElement,
-        ):
-            if (
-                expected_element.arguments != actual_element.arguments
-                or expected_element.expression != actual_element.expression
-            ):
-                raise ValueError(
-                    f"La función '{expected_element.name}' no coincide con la categoría."
-                )
-
-
-def _validate_processor_collection(
-    template: System,
-    instance: System,
-    constraints: Mapping[str, CategoryConstraint],
-) -> None:
-    _validate_collection(
-        template.processors,
-        instance.processors,
-        "processors",
-        constraints,
-    )
-    unmatched = list(instance.processors.values())
-    for expected in template.processors.values():
-        actual = next(
-            (
-                processor
-                for processor in unmatched
-                if type(processor) is type(expected)
-                and _category_name(processor) == _category_name(expected)
-            ),
-            None,
-        )
-        if actual is None:
-            continue
-        unmatched.remove(actual)
-        _validate_collection(
-            expected.ports,
-            actual.ports,
-            "processor_ports",
-            constraints,
-        )
-        if (expected.system_state is None) != (actual.system_state is None):
-            raise ValueError("El estado del processor no coincide con la categoría.")
-        if expected.system_state is not None and actual.system_state is not None:
-            _validate_state_contents(expected.system_state, actual.system_state, constraints)
-
-
-def _validate_process_collection(
-    expected: Mapping[Any, Process],
-    actual: Mapping[Any, Process],
-    path: str,
-    constraints: Mapping[str, CategoryConstraint],
-) -> None:
-    _validate_collection(expected, actual, path, constraints)
-    unmatched = list(actual.values())
-    for expected_process in expected.values():
-        actual_process = next(
-            (
-                process
-                for process in unmatched
-                if type(process) is type(expected_process)
-                and _category_name(process) == _category_name(expected_process)
-            ),
-            None,
-        )
-        if actual_process is None:
-            continue
-        unmatched.remove(actual_process)
-        for attribute, rule_name in (
-            ("trigger_ids", "process_triggers"),
-            ("action_ids", "process_actions"),
-        ):
-            expected_members = {
-                identifier: expected_process.systemic_space.get(identifier)
-                for identifier in getattr(expected_process, attribute)
-            }
-            actual_members = {
-                identifier: actual_process.systemic_space.get(identifier)
-                for identifier in getattr(actual_process, attribute)
-            }
-            if any(member is None for member in expected_members.values()) or any(
-                member is None for member in actual_members.values()
-            ):
-                raise ValueError(f"{rule_name} contiene una referencia inexistente.")
-            _validate_collection(expected_members, actual_members, rule_name, constraints)
-            expected_signature = tuple(
-                _process_member_signature(member)
-                for member in expected_members.values()
-            )
-            actual_signature = tuple(
-                _process_member_signature(member)
-                for member in actual_members.values()
-            )
-            if expected_signature != actual_signature:
-                raise ValueError(
-                    f"La composición de '{rule_name}' no coincide con la categoría."
-                )
-
-
-def _process_member_signature(member: Entity) -> tuple[Any, ...]:
-    signature = []
-    for name, value in vars(member).items():
-        if name in ("systemic_space", "identificator"):
-            continue
-        if isinstance(value, UUID):
-            reference = member.systemic_space.get(value)
-            value = (
-                None
-                if reference is None
-                else (type(reference).__name__, _category_name(reference))
-            )
-        elif isinstance(value, (tuple, list)) and all(
-            isinstance(item, UUID) for item in value
-        ):
-            value = tuple(
-                None
-                if (reference := member.systemic_space.get(item)) is None
-                else (type(reference).__name__, _category_name(reference))
-                for item in value
-            )
-        signature.append((name, value))
-    return tuple(signature)
-
-
-def _structure_topology_signature(
-    structure: SystemStructure,
-) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
-    node_signatures = {
-        identifier: (type(entity).__name__, _category_name(entity))
-        for identifier, entity in structure.nodes.items()
-    }
-    nodes = tuple(sorted(node_signatures.values()))
-    relations = tuple(sorted(
-        (
-            type(relation).__name__,
-            node_signatures.get(relation.source_id),
-            node_signatures.get(relation.target_id),
-            relation.identificator.label,
-        )
-        for relation in structure.relations.values()
-    ))
-    return nodes, relations
-
-
-def _find_parameter_targets(
-    root: System | Component,
-    target_name: str,
-    scope: str,
-) -> list[Callable[[Any], None]]:
-    targets: list[tuple[set[str], Callable[[Any], None]]] = []
-
-    def add_component(component: Component, component_scope: str) -> None:
-        for element_id, element in component.system_state.elements.items():
-            if getattr(element, "name", None) != target_name:
-                continue
-            aliases = {
-                "state",
-                "states",
-                f"{component_scope}.state",
-                f"{component_scope}.states",
-            }
-            if isinstance(element, VariableElement):
-                targets.append((
-                    aliases,
-                    lambda value, state=component.system_state, item_id=element_id:
-                        state.set_value(item_id, value),
-                ))
-            elif isinstance(element, DiscreteStateElement):
-                targets.append((
-                    aliases,
-                    lambda value, state=component.system_state, item_id=element_id:
-                        state.set_discrete_value(item_id, value),
-                ))
-        for name, property in component.systemic_semantic_state.properties.items():
-            if name == target_name:
-                targets.append((
-                    {
-                        "semantic",
-                        "semantic_state",
-                        f"{component_scope}.semantic",
-                        f"{component_scope}.semantic_state",
-                    },
-                    lambda value, state=component.systemic_semantic_state, key=name:
-                        state.set_value(key, value),
-                ))
-
-    def add_state(
-        state: SystemState,
-        state_scope: str,
-        aliases: Optional[set[str]] = None,
-    ) -> None:
-        for element_id, element in state.elements.items():
-            if getattr(element, "name", None) != target_name:
-                continue
-            element_scopes = {state_scope, f"{state_scope}.elements"}
-            element_scopes.update(aliases or ())
-            if isinstance(element, VariableElement):
-                targets.append((
-                    element_scopes,
-                    lambda value, owner=state, item_id=element_id:
-                        owner.set_value(item_id, value),
-                ))
-            elif isinstance(element, DiscreteStateElement):
-                targets.append((
-                    element_scopes,
-                    lambda value, owner=state, item_id=element_id:
-                        owner.set_discrete_value(item_id, value),
-                ))
-
-    if isinstance(root, Component):
-        add_component(root, "component")
-    else:
-        for state in root.states.values():
-            add_state(
-                state,
-                f"states.{_category_name(state)}",
-                aliases={"state", "states"},
-            )
-        components = _system_components(root)
-        for component in components.values():
-            component_scope = f"components.{_category_name(component)}"
-            add_component(component, component_scope)
-
-    matching = [
-        setter
-        for scopes, setter in targets
-        if not scope or any(
-            scope == alias or scope.startswith(alias + ".") or alias.startswith(scope + ".")
-            for alias in scopes
-        )
-    ]
-    return matching
-
-
-    
 # ======================================
 # SYSTEMS TEST ZONE
 # ======================================
-
 

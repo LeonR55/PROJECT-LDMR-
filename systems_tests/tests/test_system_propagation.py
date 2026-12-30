@@ -375,6 +375,79 @@ class ProcessorFlowTests(unittest.TestCase):
         self.assertEqual(source_state.read_value(source_stock.identificator.id), 1.0)
         self.assertEqual(target_state.read_value(target_stock.identificator.id), 0.0)
 
+    def test_process_execute_rolls_back_state_when_flow_fails(self):
+        space = SystemicSpace()
+        system = System(space)
+        state = SystemState(space)
+        marker = VariableElement(space, "marker", 0.0)
+        state.add_element(marker.identificator.id)
+        system.suscribe_systemic_description(state.identificator.id)
+
+        source, source_state, source_stock = self.make_processor(
+            space,
+            "atomic_source",
+            1.0,
+        )
+        target, target_state, target_stock = self.make_processor(
+            space,
+            "atomic_target",
+            0.0,
+        )
+        system.suscribe_systemic_description(source.identificator.id)
+        system.suscribe_systemic_description(target.identificator.id)
+        structure = FlowBusStructure(space)
+        system.suscribe_systemic_description(structure.identificator.id)
+        structure.add_node(source.identificator.id)
+        structure.add_node(target.identificator.id)
+        flow = ContinuousFlowRelation(
+            space,
+            source.identificator.id,
+            source_stock.identificator.id,
+            target.identificator.id,
+            target_stock.identificator.id,
+            rate=2.0,
+        )
+        structure.add_relation(flow.identificator.id)
+
+        trigger = ProcessTrigger(
+            space,
+            ProcessTriggerKind.INTERVAL,
+            interval=1.0,
+        )
+        set_action = ProcessAction(
+            space,
+            ProcessActionKind.SET_STATE_VALUE,
+            expression_id=ProcessExpression(
+                space,
+                ProcessExpressionOperator.CONSTANT,
+                value=9.0,
+            ).identificator.id,
+            state_id=state.identificator.id,
+            element_id=marker.identificator.id,
+        )
+        flow_action = ProcessAction(
+            space,
+            ProcessActionKind.ADVANCE_FLOW_BUS,
+            structure_id=structure.identificator.id,
+            duration=1.0,
+        )
+        process = Process(space, system.identificator.id)
+        process.add_trigger(trigger.identificator.id)
+        process.add_action(set_action.identificator.id)
+        process.add_action(flow_action.identificator.id)
+        system.suscribe_systemic_description(process.identificator.id)
+
+        with self.assertRaises(ValueError):
+            system.processes.run_process(
+                process.identificator.id,
+                trigger.identificator.id,
+                now=0.0,
+            )
+
+        self.assertEqual(state.read_value(marker.identificator.id), 0.0)
+        self.assertEqual(source_state.read_value(source_stock.identificator.id), 1.0)
+        self.assertEqual(target_state.read_value(target_stock.identificator.id), 0.0)
+
     def test_process_action_advances_continuous_flow(self):
         space = SystemicSpace()
         system = System(space)

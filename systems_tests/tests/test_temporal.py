@@ -1,11 +1,19 @@
 import unittest
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
+from unittest.mock import patch
 
 import numpy as np
+import sympy as sym
 
 from core_engine.syphen import (
+    ChangeSet,
+    Ref,
+    Sequence,
+    StateScopeAdapter,
     DiscreteStateElement,
+    DependentExpressionElement,
+    Component,
     ODEIntegrator,
     Process,
     ProcessAction,
@@ -20,6 +28,7 @@ from core_engine.syphen import (
     ProcessValueScope,
     System,
     SystemState,
+    SystemStructure,
     SystemicSpace,
     ValueConstraints,
     VariableElement,
@@ -37,6 +46,109 @@ class TemporalFeaturesTests(unittest.TestCase):
         self.assertTrue(hasattr(system.processes, "run_simpy"))
         self.assertTrue(hasattr(system.processes, "enable_history"))
 
+    def test_phase_two_ref_and_changeset_are_available(self):
+        ref = Ref(ProcessValueScope.SIMULATION_TIME)
+        first = ChangeSet(read_version=4)
+        second = ChangeSet(read_version=4)
+
+        merged = first.merge(second)
+
+        self.assertEqual(ref.scope, ProcessValueScope.SIMULATION_TIME)
+        self.assertEqual(merged.read_version, 4)
+
+    def test_process_add_action_translates_to_phase_ordered_body(self):
+        space = SystemicSpace()
+        system = System(space)
+        state = SystemState(space)
+        value = VariableElement(space, "value", 1.0)
+        state.add_element(value.identificator.id)
+        system.suscribe_systemic_description(state.identificator.id)
+
+        trigger = ProcessTrigger(
+            space,
+            ProcessTriggerKind.MANUAL,
+        )
+        expression = ProcessExpression(
+            space,
+            ProcessExpressionOperator.CONSTANT,
+            value=7.0,
+        )
+        action = ProcessAction(
+            space,
+            ProcessActionKind.SET_STATE_VALUE,
+            expression_id=expression.identificator.id,
+            state_id=state.identificator.id,
+            element_id=value.identificator.id,
+        )
+        process = Process(space, system.identificator.id)
+        process.add_trigger(trigger.identificator.id)
+        process.add_action(action.identificator.id)
+
+        self.assertIsInstance(process.body, Sequence)
+        self.assertEqual(len(process._set_assignments), 1)
+        process.add_action(action.identificator.id)
+        self.assertEqual(len(process.action_ids), 1)
+        self.assertEqual(len(process._set_assignments), 1)
+
+    def test_grouped_assignments_commit_once_and_record_history(self):
+        space = SystemicSpace()
+        system = System(space)
+        state = SystemState(space)
+        a = VariableElement(space, "a", 8.0)
+        b = VariableElement(space, "b", 0.0)
+        state.add_element(a.identificator.id)
+        state.add_element(b.identificator.id)
+        system.suscribe_systemic_description(state.identificator.id)
+        history = system.processes.enable_history()
+        trigger = ProcessTrigger(space, ProcessTriggerKind.MANUAL)
+        a_expression = ProcessExpression(
+            space,
+            ProcessExpressionOperator.CONSTANT,
+            value=3.0,
+        )
+        b_expression = ProcessExpression(
+            space,
+            ProcessExpressionOperator.CONSTANT,
+            value=7.0,
+        )
+        a_action = ProcessAction(
+            space,
+            ProcessActionKind.SET_STATE_VALUE,
+            expression_id=a_expression.identificator.id,
+            state_id=state.identificator.id,
+            element_id=a.identificator.id,
+        )
+        b_action = ProcessAction(
+            space,
+            ProcessActionKind.SET_STATE_VALUE,
+            expression_id=b_expression.identificator.id,
+            state_id=state.identificator.id,
+            element_id=b.identificator.id,
+        )
+        process = Process(space, system.identificator.id)
+        process.add_trigger(trigger.identificator.id)
+        process.add_action(a_action.identificator.id)
+        process.add_action(b_action.identificator.id)
+        system.suscribe_systemic_description(process.identificator.id)
+
+        self.assertTrue(
+            process.execute(
+                trigger.identificator.id,
+                now=0.0,
+            )
+        )
+        self.assertEqual(state.read_value(a.identificator.id), 3.0)
+        self.assertEqual(state.read_value(b.identificator.id), 7.0)
+        self.assertGreaterEqual(len(history.samples), 2)
+
+    def test_unadapted_process_value_scope_fails_explicitly(self):
+        space = SystemicSpace()
+        with self.assertRaises(NotImplementedError):
+            ProcessValueRef(
+                space,
+                ProcessValueScope.SEMANTIC_STATE,
+            )
+
     def make_state(self, **variables):
         space = SystemicSpace()
         state = SystemState(space)
@@ -49,6 +161,54 @@ class TemporalFeaturesTests(unittest.TestCase):
         system = System(space)
         system.suscribe_systemic_description(state.identificator.id)
         return space, system, state, elements
+
+    def test_single_derived_expression_returns_mapping_result(self):
+        space = SystemicSpace()
+        state = SystemState(space)
+        x = VariableElement(space, "x", 3.0)
+        state.add_element(x.identificator.id)
+        derived = DependentExpressionElement(
+            space,
+            "square",
+            sym.Pow(x.symbol, 2),
+        )
+        state.add_element(derived.identificator.id)
+
+        state.compile_state({derived.symbol: derived.expression})
+        result = state.evaluate()
+
+        self.assertIn(derived.symbol, result)
+        self.assertEqual(float(result[derived.symbol]), 9.0)
+        vector_result = state.evaluate(
+            custom_values={"x": np.array([1.0, 2.0, 3.0])}
+        )
+        np.testing.assert_array_equal(
+            vector_result[derived.symbol],
+            np.array([1.0, 4.0, 9.0]),
+        )
+
+    def test_component_state_is_resolved_for_process_read(self):
+        space = SystemicSpace()
+        system = System(space)
+        component = Component(space, label="Tank")
+        level = VariableElement(space, "level", 3.0)
+        component.system_state.add_element(level.identificator.id)
+        structure = SystemStructure(space)
+        structure.add_component(component.identificator.id)
+        system.suscribe_systemic_description(structure.identificator.id)
+        reference = ProcessValueRef(
+            space,
+            ProcessValueScope.SYSTEM_STATE,
+            level.identificator.id,
+            component.system_state.identificator.id,
+        )
+        expression = ProcessExpression(
+            space,
+            ProcessExpressionOperator.READ,
+            value_ref_id=reference.identificator.id,
+        )
+
+        self.assertEqual(expression.evaluate(system, None), 3.0)
 
     def test_history_records_numeric_samples_and_discrete_events(self):
         _, system, state, elements = self.make_state(level=(1.0, None))
@@ -176,6 +336,65 @@ class TemporalFeaturesTests(unittest.TestCase):
 
         self.assertEqual(state.read_value(count.identificator.id), 1.0)
 
+    def test_condition_is_evaluated_once_per_trigger_dispatch(self):
+        space, system, state, elements = self.make_state(
+            active=(1.0, None),
+            count=(0.0, None),
+        )
+        active_value = ProcessExpression(
+            space,
+            ProcessExpressionOperator.READ,
+            value_ref_id=ProcessValueRef(
+                space,
+                ProcessValueScope.SYSTEM_STATE,
+                elements["active"].identificator.id,
+                state.identificator.id,
+            ).identificator.id,
+        )
+        zero = ProcessExpression(
+            space,
+            ProcessExpressionOperator.CONSTANT,
+            value=0.0,
+        )
+        condition = ProcessCondition(
+            space,
+            ProcessConditionOperator.GREATER,
+            (active_value.identificator.id, zero.identificator.id),
+        )
+        trigger = ProcessTrigger(
+            space,
+            ProcessTriggerKind.CONDITION,
+            condition_id=condition.identificator.id,
+        )
+        action = ProcessAction(
+            space,
+            ProcessActionKind.SET_STATE_VALUE,
+            expression_id=ProcessExpression(
+                space,
+                ProcessExpressionOperator.CONSTANT,
+                value=1.0,
+            ).identificator.id,
+            state_id=state.identificator.id,
+            element_id=elements["count"].identificator.id,
+        )
+        process = Process(space, system.identificator.id)
+        process.add_trigger(trigger.identificator.id)
+        process.add_action(action.identificator.id)
+        system.suscribe_systemic_description(process.identificator.id)
+
+        with patch.object(
+            condition,
+            "evaluate",
+            wraps=condition.evaluate,
+        ) as evaluate:
+            system.processes.trigger_processes(
+                ProcessTriggerKind.CONDITION,
+                now=0.0,
+            )
+
+        evaluate.assert_called_once()
+        self.assertEqual(state.read_value(elements["count"].identificator.id), 1.0)
+
     def test_calendar_trigger_uses_aware_datetime_origin(self):
         space, system, state, elements = self.make_state(value=(0.0, None))
         value = elements["value"]
@@ -253,6 +472,36 @@ class TemporalFeaturesTests(unittest.TestCase):
             integrator.integrate((0.0, 1.0))
 
         self.assertEqual(state.read_value(element_id), 1.0)
+
+    def test_deleting_process_cancels_scheduled_execution(self):
+        space, system, state, elements = self.make_state(value=(0.0, None))
+        trigger = ProcessTrigger(
+            space,
+            ProcessTriggerKind.INTERVAL,
+            interval=0.5,
+            initial_delay=0.0,
+        )
+        action = ProcessAction(
+            space,
+            ProcessActionKind.SET_STATE_VALUE,
+            expression_id=ProcessExpression(
+                space,
+                ProcessExpressionOperator.CONSTANT,
+                value=1.0,
+            ).identificator.id,
+            state_id=state.identificator.id,
+            element_id=elements["value"].identificator.id,
+        )
+        process = Process(space, system.identificator.id)
+        process.add_trigger(trigger.identificator.id)
+        process.add_action(action.identificator.id)
+        system.suscribe_systemic_description(process.identificator.id)
+
+        system.processes.run_simpy(until=0.1)
+        del system.processes[process.identificator.id]
+        system.processes.run_simpy(until=1.1)
+
+        self.assertEqual(state.read_value(elements["value"].identificator.id), 1.0)
 
     def test_calendar_trigger_rejects_naive_datetime(self):
         space = SystemicSpace()

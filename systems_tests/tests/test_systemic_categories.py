@@ -1,6 +1,9 @@
 import unittest
 
 from core_engine.syphen import (
+    CategoryCompositionValidator,
+    CategoryGraphBuilder,
+    CategoryParameterResolver,
     Component,
     CategoryConstraint,
     System,
@@ -23,6 +26,12 @@ class SystemicCategoryTests(unittest.TestCase):
             SystemicProperty("material", "steel")
         )
         category = SystemicCategory(component, label="Mechanical component")
+        self.assertIsInstance(category.instance_builder, CategoryGraphBuilder)
+        self.assertIsInstance(category.parameter_resolver, CategoryParameterResolver)
+        self.assertIsInstance(
+            category.composition_validator,
+            CategoryCompositionValidator,
+        )
 
         target_space = SystemicSpace()
         instance = Component.from_category(
